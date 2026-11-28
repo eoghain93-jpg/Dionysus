@@ -73,7 +73,7 @@ export default function OrderPanel({
   const hasItems = orderItems.length > 0
   const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0)
   // "One more and settle": offered whenever the member on the sale owes
-  // something. Settling writes straight to the database, so it needs the
+  // something (the whole tab, or part of it, chosen on the settle screen). Settling writes straight to the database, so it needs the
   // till online; a blocked tab can still be paid off this way.
   const canSettle = !!onSettleAndPay && !!activeMember && Number(activeMember.tab_balance) > 0
   const hint = tabBlocked ? 'Take cash or card for this sale'
@@ -342,7 +342,7 @@ export default function OrderPanel({
             </div>
             {lastSale.tabSettled > 0 && (
               <div className="text-amber-300 text-[15px] font-bold">
-                Tab settled too · £{lastSale.tabSettled.toFixed(2)}
+                {Number(lastSale.member?.tab_balance) > 0 ? 'Paid off tab' : 'Tab settled too'} · £{lastSale.tabSettled.toFixed(2)}
               </div>
             )}
             <div className="flex gap-2 mt-2">

@@ -250,8 +250,9 @@ export default function TillPage() {
     }, { severity: saved === 'failed' ? 2 : saved === 'online' ? 0 : 1 })
   }, [isOnline, clearOrder])
 
-  // "One more and settle": one payment covers this round AND clears the
-  // member's tab. The tab is settled FIRST — it is the only step that can
+  // "One more and settle": one payment covers this round AND the member's
+  // tab — all of it, or the part staff typed (tabAmount). The tab payment is
+  // taken FIRST — it is the only step that can
   // fail outright, and if it does nothing has been recorded and the order is
   // still on the till. The round then goes through as a normal cash/card
   // sale, which never fails (worst case it queues on this till). Two rows

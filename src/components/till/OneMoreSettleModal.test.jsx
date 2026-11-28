@@ -78,7 +78,7 @@ describe('OneMoreSettleModal', () => {
     const onPay = vi.fn().mockRejectedValue(new Error('network down'))
     const { onClose } = await open({ onPay })
     await click('Card')
-    expect(screen.getByRole('alert')).toHaveTextContent('Couldn\'t settle the tab — network down. Nothing has been recorded')
+    expect(screen.getByRole('alert')).toHaveTextContent('Couldn\'t take the tab payment — network down. Nothing has been recorded')
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Card' })).toBeEnabled()
   })
@@ -118,5 +118,71 @@ describe('OneMoreSettleModal', () => {
     expect(onPay).not.toHaveBeenCalled()
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+})
+
+describe('OneMoreSettleModal — part of the tab', () => {
+  const type = value => fireEvent.change(screen.getByLabelText('Amount to take off the tab (£)'), { target: { value } })
+
+  it('starts on the whole tab', async () => {
+    await open()
+    expect(screen.getByRole('button', { name: 'Whole tab' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByLabelText('Amount to take off the tab (£)')).toBeNull()
+  })
+
+  it('takes nothing until an amount has been typed — it is never pre-filled', async () => {
+    await open()
+    await click('Part of tab')
+    expect(screen.getByLabelText('Amount to take off the tab (£)')).toHaveValue(null)
+    expect(screen.getByRole('button', { name: 'Card' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Cash' })).toBeDisabled()
+  })
+
+  it('pays the round plus the typed amount, and says what stays on the tab', async () => {
+    const { onPay, onClose } = await open()
+    await click('Part of tab')
+    type('8')
+    expect(screen.getByText('£13.50')).toBeInTheDocument()
+    expect(screen.getByText('£12.00 stays on the tab')).toBeInTheDocument()
+    await click('Card')
+    expect(onPay).toHaveBeenCalledWith('card', 8)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses more than is on the tab', async () => {
+    const { onPay } = await open()
+    await click('Part of tab')
+    type('20.01')
+    expect(screen.getByText('That is more than the £20.00 on the tab')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Card' })).toBeDisabled()
+    expect(onPay).not.toHaveBeenCalled()
+  })
+
+  it('rounds to whole pence', async () => {
+    const { onPay } = await open()
+    await click('Part of tab')
+    type('7.999')
+    await click('Card')
+    expect(onPay).toHaveBeenCalledWith('card', 8)
+  })
+
+  it('cash asks for the round plus the part payment', async () => {
+    const { onPay } = await open()
+    await click('Part of tab')
+    type('10')
+    await click('Cash')
+    expect(screen.getAllByText('£15.50').length).toBeGreaterThan(0)
+    await click('Exact')
+    await click('Confirm')
+    expect(onPay).toHaveBeenCalledWith('cash', 10)
+  })
+
+  it('going back to the whole tab drops the typed amount', async () => {
+    const { onPay } = await open()
+    await click('Part of tab')
+    type('8')
+    await click('Whole tab')
+    await click('Card')
+    expect(onPay).toHaveBeenCalledWith('card', 20)
   })
 })
