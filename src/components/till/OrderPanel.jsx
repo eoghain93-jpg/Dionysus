@@ -1,8 +1,10 @@
 import { useState, useEffect } from 'react'
 import { Banknote, CreditCard, Receipt, Plus, Minus, ChevronDown, Clock, Lock, Check } from 'lucide-react'
 import { useTillStore } from '../../stores/tillStore'
+import { useSyncStore } from '../../stores/syncStore'
 import { logEvent } from '../../lib/audit/log'
 import CashPaymentModal from './CashPaymentModal'
+import OneMoreSettleModal from './OneMoreSettleModal'
 import BlurredAmount from '../ui/BlurredAmount'
 
 // How long "Confirm void" stays armed before it quietly stands down.
@@ -47,9 +49,11 @@ function orderDetail(lines, member) {
  * @param {function} [onFixPayment] - open the recent-sales screen
  * @param {object}   [undo]        - the last tile tapped ({ name }), offered back
  * @param {function} [onUndo]
+ * @param {function} [onSettleAndPay] - async (method, tabAmount): settle the
+ *   member's tab and pay for this order in one payment ("one more and settle")
  */
 export default function OrderPanel({
-  onCheckout, onClose, products = [], usual = [], onAddUsual, onSameAgain, onFixPayment, undo, onUndo,
+  onCheckout, onClose, products = [], usual = [], onAddUsual, onSameAgain, onFixPayment, undo, onUndo, onSettleAndPay,
 }) {
   const {
     orderItems, activeMember, activeMemberTab, clearMember, updateQuantity, getTotal, clearOrder,
@@ -58,10 +62,24 @@ export default function OrderPanel({
   const [paying, setPaying] = useState(false)
   const [showCashModal, setShowCashModal] = useState(false)
   const [voidArmed, setVoidArmed] = useState(false)
+  const [showSettle, setShowSettle] = useState(false)
+  // Who the settle screen was opened for: the order (and its member) is
+  // cleared when the sale completes, while the screen may still be showing
+  // the change to give.
+  const [settleMember, setSettleMember] = useState(null)
+  const isOnline = useSyncStore(s => s.isOnline)
   const total = getTotal()
   const tabBlocked = !!activeMember?.tab_blocked
   const hasItems = orderItems.length > 0
   const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0)
+  // "One more and settle": offered whenever the member on the sale owes
+  // something. Settling writes straight to the database, so it needs the
+  // till online; a blocked tab can still be paid off this way.
+  const canSettle = !!onSettleAndPay && !!activeMember && Number(activeMember.tab_balance) > 0
+  const hint = tabBlocked ? 'Take cash or card for this sale'
+    : !activeMember ? 'Add a member to use Tab'
+    : canSettle && !isOnline ? 'Settling a tab needs the till online'
+    : ''
   // The "Sale complete" note belongs to the customer just served. Once someone
   // else is put on the sale it goes: left up, it shows the last person's name
   // under the new one, and "Same again" would swap the sale back to them.
@@ -322,6 +340,11 @@ export default function OrderPanel({
               £{lastSale.total.toFixed(2)} {PAYMENT_LABELS[lastSale.paymentMethod] ?? lastSale.paymentMethod}
               {lastSale.member ? ` · ${lastSale.member.name}` : ''}
             </div>
+            {lastSale.tabSettled > 0 && (
+              <div className="text-amber-300 text-[15px] font-bold">
+                Tab settled too · £{lastSale.tabSettled.toFixed(2)}
+              </div>
+            )}
             <div className="flex gap-2 mt-2">
               {onSameAgain && (
                 <button
@@ -427,10 +450,31 @@ export default function OrderPanel({
             </button>
           ))}
         </div>
-        <p className={`text-sm font-semibold text-center min-h-[20px] ${tabBlocked ? 'text-red-300' : 'text-slate-400'}`}>
-          {tabBlocked ? 'Take cash or card for this sale' : !activeMember ? 'Add a member to use Tab' : ''}
-        </p>
+        {canSettle && (
+          <button
+            onClick={() => { setSettleMember(activeMember); setShowSettle(true) }}
+            disabled={paying || !hasItems || !isOnline}
+            className="min-h-[56px] rounded-2xl border-[1.5px] border-amber-800 bg-slate-800 hover:bg-slate-700
+              text-amber-300 text-[17px] font-extrabold transition-colors cursor-pointer active:scale-95
+              disabled:opacity-35 disabled:cursor-not-allowed"
+          >
+            One more &amp; settle tab
+          </button>
+        )}
+        {(hint || !canSettle) && (
+          <p className={`text-sm font-semibold text-center min-h-[20px] ${tabBlocked ? 'text-red-300' : 'text-slate-400'}`}>
+            {hint}
+          </p>
+        )}
       </div>
+      {showSettle && settleMember && (
+        <OneMoreSettleModal
+          member={settleMember}
+          orderTotal={total}
+          onPay={onSettleAndPay}
+          onClose={() => { setShowSettle(false); setSettleMember(null) }}
+        />
+      )}
       {showCashModal && (
         <CashPaymentModal
           total={total}
