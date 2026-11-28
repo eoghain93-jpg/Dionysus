@@ -5,6 +5,7 @@ import { useTillStore } from '../stores/tillStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useToastStore } from '../hooks/useToast'
 import { saveOrder } from '../lib/orders'
+import { settleTab } from '../lib/members'
 import { printReceipt, getPrinterIp } from '../lib/starPrinter'
 import { logEvent } from '../lib/audit/log'
 
@@ -28,7 +29,10 @@ vi.mock('../lib/favourites', () => ({
   fetchPopularProductIds: vi.fn().mockResolvedValue([]),
   fetchMemberUsual: vi.fn().mockResolvedValue([]),
 }))
-vi.mock('../lib/members', () => ({ findMemberByNumber: vi.fn().mockResolvedValue(null) }))
+vi.mock('../lib/members', () => ({
+  findMemberByNumber: vi.fn().mockResolvedValue(null),
+  settleTab: vi.fn(),
+}))
 
 // The page is tested for what IT does (checkout, and the handlers it passes
 // down); every child is a stub with just enough buttons to drive them.
@@ -50,8 +54,9 @@ vi.mock('../components/till/RecentSalesModal', () => ({
   default: () => <div data-testid="recent-sales" />,
 }))
 vi.mock('../components/till/OrderPanel', () => ({
-  default: ({ onCheckout, undo, onUndo }) => (
+  default: ({ onCheckout, undo, onUndo, onSettleAndPay }) => (
     <div>
+      <button onClick={() => onSettleAndPay('card', 20).catch(err => { globalThis.settleError = err })}>Settle And Pay</button>
       {undo && <button onClick={onUndo}>Undo {undo.name}</button>}
       <button onClick={() => onCheckout('card')}>Pay Card</button>
       <button onClick={() => onCheckout('cash')}>Pay Cash</button>
@@ -224,6 +229,48 @@ describe('TillPage — blocked tab', () => {
     logEvent.mockClear()
     await pay('Card')
     expect(eventsOfType('tab.sale_refused_blocked')).toEqual([])
+  })
+})
+
+describe('TillPage — one more and settle', () => {
+  const alice = { id: 'm1', name: 'Alice', membership_number: 'M0001', tab_balance: 20 }
+  const settleAndPay = () =>
+    act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Settle And Pay' })[0]) })
+
+  beforeEach(() => { globalThis.settleError = null })
+
+  it('settles the tab, then rings the round as a normal card sale', async () => {
+    settleTab.mockResolvedValue(0)
+    renderTill({ activeMember: alice })
+    await settleAndPay()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(settleTab).toHaveBeenCalledWith('m1', 20, 'card', 'staff-1')
+    // The round is NOT a tab sale and carries only its own total.
+    const [order] = saveOrder.mock.calls[0]
+    expect(order).toMatchObject({ member_id: 'm1', payment_method: 'card', total_amount: 19.8 })
+    // The tab is paid before the sale is stored.
+    expect(settleTab.mock.invocationCallOrder[0]).toBeLessThan(saveOrder.mock.invocationCallOrder[0])
+    // One receipt for everything handed over.
+    expect(printReceipt.mock.calls[0][0]).toMatchObject({ total: 39.8, paymentMethod: 'card' })
+    expect(eventsOfType('sale.completed')[0][1]).toMatchObject({ total: 19.8, method: 'card', tab_settled: 20 })
+    expect(useTillStore.getState().lastSale).toMatchObject({ total: 19.8, tabSettled: 20, member: { tab_balance: 0 } })
+  })
+
+  it('records nothing and keeps the order when the tab cannot be settled', async () => {
+    settleTab.mockRejectedValue(new Error('network down'))
+    renderTill({ activeMember: alice })
+    await settleAndPay()
+    expect(globalThis.settleError?.message).toBe('network down')
+    expect(saveOrder).not.toHaveBeenCalled()
+    expect(printReceipt).not.toHaveBeenCalled()
+    expect(useTillStore.getState().orderItems).toHaveLength(2)
+    expect(useTillStore.getState().activeMember).toEqual(alice)
+  })
+
+  it('an ordinary sale carries no tab_settled', async () => {
+    renderTill()
+    await pay('Card')
+    expect(eventsOfType('sale.completed')[0][1]).not.toHaveProperty('tab_settled')
   })
 })
 

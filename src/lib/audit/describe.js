@@ -1967,6 +1967,7 @@ function describeEvent(entry, ctx) {
       const extra = []
       if (has(d, 'lines')) extra.push(count(d.lines, 'line'))
       if (d.printed === false) extra.push('No receipt was printed')
+      if (Number(d.tab_settled) > 0) extra.push(`Paid together with a tab payment of ${money(d.tab_settled)} (one more and settle)`)
       if (d.saved === 'failed') {
         const items = asList(d.items).filter(isObj)
         if (items.length) {
@@ -1978,7 +1979,8 @@ function describeEvent(entry, ctx) {
       return out(`Sale of ${what} kept on the till to send later (no connection)`, extra)
     }
     case 'sale.cash_tendered':
-      return out(`${d.tab_payment ? 'Cash tab payment' : 'Cash sale'} of ${money(d.total)}: ${money(d.tendered)} handed over, ${money(d.change)} change`)
+      return out(`${d.tab_payment ? 'Cash tab payment' : 'Cash sale'} of ${money(d.total)}: ${money(d.tendered)} handed over, ${money(d.change)} change`,
+        Number(d.with_tab_payment) > 0 ? [`Includes a tab payment of ${money(d.with_tab_payment)} (one more and settle)`] : [])
 
     case 'drawer.opened_no_sale':
       return out(`Cash drawer opened without a sale${d.source ? ` (from ${DRAWER_SOURCES[d.source] ?? prettify(d.source)})` : ''}`)

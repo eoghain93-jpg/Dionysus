@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, act } from '@testing-library/react'
+import { render, screen, fireEvent, act, cleanup, within } from '@testing-library/react'
 import OrderPanel from './OrderPanel'
 import { useTillStore } from '../../stores/tillStore'
 import { logEvent } from '../../lib/audit/log'
+import { useSyncStore } from '../../stores/syncStore'
+
+vi.mock('../../lib/members', () => ({ findMemberByNumber: vi.fn().mockResolvedValue(null) }))
 
 vi.mock('../../lib/audit/log', () => ({ logEvent: vi.fn() }))
 
@@ -346,5 +349,58 @@ describe('OrderPanel order controls', () => {
     expect(screen.getByText('Sale complete')).toBeInTheDocument()
     act(() => useTillStore.setState({ activeMember: member }))
     expect(screen.queryByText('Sale complete')).not.toBeInTheDocument()
+  })
+})
+
+describe('OrderPanel — one more and settle', () => {
+  const button = () => screen.queryByRole('button', { name: 'One more & settle tab' })
+  function renderWith(state, props = {}) {
+    useTillStore.setState({ orderItems: [], activeMember: null, membersOnlyMode: false, ...state })
+    const onSettleAndPay = vi.fn().mockResolvedValue(undefined)
+    render(<OrderPanel onCheckout={vi.fn()} onSettleAndPay={onSettleAndPay} {...props} />)
+    return { onSettleAndPay }
+  }
+
+  beforeEach(() => useSyncStore.setState({ isOnline: true }))
+
+  it('is offered when the member on the sale has a tab to pay', () => {
+    renderWith({ orderItems: [lager], activeMember: alice })
+    expect(button()).toBeEnabled()
+  })
+
+  it('is not offered with no member, or a member who owes nothing', () => {
+    renderWith({ orderItems: [lager] })
+    expect(button()).toBeNull()
+    cleanup()
+    renderWith({ orderItems: [lager], activeMember: { ...alice, tab_balance: 0 } })
+    expect(button()).toBeNull()
+  })
+
+  it('needs something on the order', () => {
+    renderWith({ activeMember: alice })
+    expect(button()).toBeDisabled()
+  })
+
+  it('needs the till online, and says so', () => {
+    useSyncStore.setState({ isOnline: false })
+    renderWith({ orderItems: [lager], activeMember: alice })
+    expect(button()).toBeDisabled()
+    expect(screen.getByText('Settling a tab needs the till online')).toBeInTheDocument()
+  })
+
+  it('is still offered on a blocked tab — paying a tab off is never stopped', () => {
+    renderWith({ orderItems: [lager], activeMember: { ...alice, tab_blocked: true } })
+    expect(button()).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeDisabled()
+  })
+
+  it('opens the settle screen with the round and the tab added up', async () => {
+    const { onSettleAndPay } = renderWith({ orderItems: [lager], activeMember: alice })
+    fireEvent.click(button())
+    expect(await screen.findByText('£17.50')).toBeInTheDocument()
+    const dialog = within(screen.getByRole('dialog'))
+    await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Card' })) })
+    expect(onSettleAndPay).toHaveBeenCalledWith('card', 12.5)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 })

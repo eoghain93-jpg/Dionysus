@@ -8,7 +8,7 @@ import { getTillId } from '../lib/till'
 import { fetchTabAges, isTabBlocked } from '../lib/tabs'
 import { fetchPopularProductIds, fetchMemberUsual, planUsual } from '../lib/favourites'
 import { SHOT_BUNDLE_QTY, SHOT_BUNDLE_TOTAL, isShotBundleEligible } from '../lib/shotBundle'
-import { findMemberByNumber } from '../lib/members'
+import { findMemberByNumber, settleTab } from '../lib/members'
 import { printReceipt, getPrinterIp } from '../lib/starPrinter'
 import { logEvent } from '../lib/audit/log'
 import { useToastStore } from '../hooks/useToast'
@@ -156,7 +156,10 @@ export default function TillPage() {
     if (orderItems.length === 0) setShowMobileOrder(false)
   }, [orderItems.length])
 
-  const handleCheckout = useCallback(async (paymentMethod) => {
+  // tabSettled: a tab payment just taken in the same payment as this sale
+  // ("one more and settle", see handleSettleAndPay). The sale itself is
+  // recorded exactly as any other; the receipt covers both.
+  const handleCheckout = useCallback(async (paymentMethod, { tabSettled = 0 } = {}) => {
     const total = useTillStore.getState().getTotal()
     const currentItems = useTillStore.getState().orderItems
     const currentMember = useTillStore.getState().activeMember
@@ -215,7 +218,7 @@ export default function TillPage() {
     // the job is silently skipped, and so is the drawer kick).
     let printed = false
     try {
-      await printReceipt({ orderId: order.id, total, paymentMethod, createdAt: order.created_at })
+      await printReceipt({ orderId: order.id, total: total + tabSettled, paymentMethod, createdAt: order.created_at })
       printed = !!getPrinterIp()
     } catch (err) {
       console.error('Print failed:', err)
@@ -224,7 +227,7 @@ export default function TillPage() {
     }
 
     // Kept for the "Sale complete" note and the "Same again" button.
-    useTillStore.getState().setLastSale({ items: currentItems, member: currentMember, total, paymentMethod })
+    useTillStore.getState().setLastSale({ items: currentItems, member: currentMember, total, paymentMethod, tabSettled })
     setUndo(null)
     clearOrder()
 
@@ -240,11 +243,34 @@ export default function TillPage() {
       lines: items.length,
       saved,
       printed,
+      ...(tabSettled > 0 ? { tab_settled: Number(tabSettled.toFixed(2)) } : {}),
       ...(saved === 'failed'
         ? { member_id: order.member_id, items: items.slice(0, 40).map(i => ({ product_id: i.product_id, quantity: i.quantity, unit_price: i.unit_price })) }
         : {}),
     }, { severity: saved === 'failed' ? 2 : saved === 'online' ? 0 : 1 })
   }, [isOnline, clearOrder])
+
+  // "One more and settle": one payment covers this round AND clears the
+  // member's tab. The tab is settled FIRST — it is the only step that can
+  // fail outright, and if it does nothing has been recorded and the order is
+  // still on the till. The round then goes through as a normal cash/card
+  // sale, which never fails (worst case it queues on this till). Two rows
+  // result, a tab payment and a sale, so either can be put right from Fix
+  // Payment the usual way. Throws if the tab could not be settled.
+  const handleSettleAndPay = useCallback(async (paymentMethod, tabAmount) => {
+    const member = useTillStore.getState().activeMember
+    if (!member) throw new Error('No member on this sale')
+    const newBalance = await settleTab(
+      member.id, tabAmount, paymentMethod, useSessionStore.getState().activeStaff?.id,
+    )
+    if (useTillStore.getState().activeMember?.id === member.id) {
+      useTillStore.setState({
+        activeMember: { ...member, tab_balance: Number.isFinite(newBalance) ? newBalance : 0 },
+        activeMemberTab: null,
+      })
+    }
+    await handleCheckout(paymentMethod, { tabSettled: tabAmount })
+  }, [handleCheckout])
 
   if (!activeStaff) { return <PinLoginScreen /> }
 
@@ -335,6 +361,7 @@ export default function TillPage() {
     usual: usualLines,
     onAddUsual: handleAddUsual,
     onSameAgain: handleSameAgain,
+    onSettleAndPay: handleSettleAndPay,
     onFixPayment: () => { setShowRecentSales(true); logEvent('sales.recent_viewed') },
     // On tablet and up the Undo prompt lives in the order panel, so it never
     // covers a tile; phones (no side panel) get a floating one instead.
