@@ -256,6 +256,14 @@ describe('TillPage — one more and settle', () => {
     expect(useTillStore.getState().lastSale).toMatchObject({ total: 19.8, tabSettled: 20, member: { tab_balance: 0 } })
   })
 
+  it('a part payment leaves the rest on the tab', async () => {
+    settleTab.mockResolvedValue(12)
+    renderTill({ activeMember: { ...alice, tab_balance: 32 } })
+    await settleAndPay()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(useTillStore.getState().lastSale).toMatchObject({ tabSettled: 20, member: { tab_balance: 12 } })
+  })
+
   it('records nothing and keeps the order when the tab cannot be settled', async () => {
     settleTab.mockRejectedValue(new Error('network down'))
     renderTill({ activeMember: alice })
