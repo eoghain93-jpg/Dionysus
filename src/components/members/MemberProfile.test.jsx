@@ -95,3 +95,24 @@ describe('MemberProfile — tab balance', () => {
     ])
   })
 })
+
+describe('MemberProfile — tab block wording', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('says an automatic block lifts when the tab is paid', () => {
+    renderProfile({
+      id: 'mem-2', name: 'Alice', membership_number: '7', tab_balance: '12.50',
+      tab_blocked: true, tab_block_auto: true, tab_blocked_at: '2026-12-10T06:10:00.000Z',
+    })
+    expect(screen.getByText('Blocked automatically on 10 Dec — lifts when the tab is paid')).toBeInTheDocument()
+    expect(screen.queryByText('Tab blocked — cash or card only')).not.toBeInTheDocument()
+  })
+
+  it('words a block set by staff as before', () => {
+    renderProfile({
+      id: 'mem-3', name: 'Bob', membership_number: '8', tab_balance: '8.00',
+      tab_blocked: true, tab_block_auto: false, tab_blocked_at: '2026-12-01T20:00:00.000Z',
+    })
+    expect(screen.getByText('Tab blocked — cash or card only')).toBeInTheDocument()
+  })
+})

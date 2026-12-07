@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useId } from 'react'
 import { X, Clock, Phone, Mail, Calendar, Star, CreditCard, KeyRound, Edit2, Lock } from '../../lib/icons'
 import { supabase } from '../../lib/supabase'
 import { setTabBlocked } from '../../lib/tabs'
+import { autoBlockLabel } from '../../lib/tabBlock'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useToastStore } from '../../hooks/useToast'
 import { useCanUnblockTabs } from '../../hooks/useCanUnblockTabs'
@@ -206,7 +207,7 @@ export default function MemberProfile({ member, onClose, onEdit, onSettleTab }) 
               {tabBlocked && (
                 <p className="text-red-300 text-sm font-semibold mt-1 flex items-center gap-1.5">
                   <Lock size={14} className="shrink-0" aria-hidden="true" />
-                  Tab blocked — cash or card only
+                  {autoBlockLabel(member) ?? 'Tab blocked — cash or card only'}
                 </p>
               )}
             </div>
