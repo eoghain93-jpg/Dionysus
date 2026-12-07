@@ -20,12 +20,24 @@ const owes = m => Number(m.tab_balance) > 0
 // staff blocked by hand and since paid off waits here for Admin or Nikki.
 const stillListed = m => owes(m) || !!m.tab_blocked
 
-// The row after its balance changed. An automatic block lifts itself in
-// the database the moment the balance reaches zero
-// (members_tab_auto_unblock), so the row is shown the same way.
-function withBalance(m, balance) {
-  const lifted = m.tab_blocked && m.tab_block_auto && balance <= 0
-  return { ...m, tab_balance: balance, ...(lifted ? { tab_blocked: false, tab_block_auto: false } : {}) }
+// The row after its balance changed.
+// - The sums behind `amount` are float subtractions (8.30 - 4.10 - 4.20 is
+//   8.9e-16, not 0), while the database holds exact pence; round to pence so
+//   a tab that is paid off here is paid off there too.
+// - An automatic block lifts itself in the database the moment the balance
+//   reaches zero (members_tab_auto_unblock), so the row is shown the same way.
+// - A tab owing nothing is not overdue. A row that stays listed because
+//   staff blocked it must not keep its "no payment for N days" from before.
+function withBalance(m, amount) {
+  const balance = Math.max(0, Math.round(amount * 100)) / 100
+  const paid = balance <= 0
+  const lifted = paid && m.tab_blocked && m.tab_block_auto
+  return {
+    ...m,
+    tab_balance: balance,
+    ...(paid ? { overdue: false, days: null, unpaid_since: null } : {}),
+    ...(lifted ? { tab_blocked: false, tab_block_auto: false } : {}),
+  }
 }
 
 export default function TabsPage() {

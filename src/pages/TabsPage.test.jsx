@@ -583,6 +583,44 @@ describe('TabsPage automatic blocks and paid-off blocked tabs', () => {
     expect(setTabBlocked).toHaveBeenCalledWith('m3', false, undefined)
   })
 
+  it('stops calling a tab overdue once it is paid in full, even while it stays listed as blocked', async () => {
+    fetchOpenTabs.mockResolvedValue([
+      { id: 'm2', name: 'Bob', tab_balance: 8.00, membership_number: 'M0002', days: 21, overdue: true,
+        unpaid_since: '2026-11-16T20:00:00.000Z', last_paid_at: null,
+        tab_blocked: true, tab_block_auto: false, tab_blocked_at: '2026-12-01T20:00:00.000Z' },
+    ])
+    useTabAlertStore.setState({ overdueCount: 0 })
+    render(<TabsPage />)
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('1 tab has had no payment'))
+    await waitFor(() => expect(useTabAlertStore.getState().overdueCount).toBe(1))
+    fireEvent.click(screen.getByRole('button', { name: 'Settle tab for Bob' }))
+    fireEvent.click(screen.getByText('Confirm Settle Full'))
+    await waitFor(() => expect(screen.getByText('Blocked — paid in full')).toBeInTheDocument())
+    expect(screen.queryByText(/No payment for/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    await waitFor(() => expect(useTabAlertStore.getState().overdueCount).toBe(0))
+  })
+
+  it('drops an automatically blocked tab when its drinks are removed one by one (8.30 - 4.10 - 4.20 is not 0 in floats)', async () => {
+    fetchOpenTabs.mockResolvedValue([
+      { id: 'm1', name: 'Alice', tab_balance: 8.30, membership_number: 'M0001', days: 3, overdue: false, last_paid_at: null,
+        tab_blocked: true, tab_block_auto: true, tab_blocked_at: '2026-12-10T06:10:00.000Z' },
+    ])
+    fetchTabOrders.mockResolvedValue([
+      { id: 'o1', created_at: '2026-12-09T20:00:00Z', total_amount: 4.10, order_items: [] },
+      { id: 'o2', created_at: '2026-12-09T21:00:00Z', total_amount: 4.20, order_items: [] },
+    ])
+    render(<TabsPage />)
+    await waitFor(() => screen.getByText('Alice'))
+    fireEvent.click(screen.getByText('Alice'))
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Remove order from tab' })).toHaveLength(2))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove order from tab' })[0])
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Remove order from tab' })).toHaveLength(1))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove order from tab' }))
+    await waitFor(() => expect(screen.queryByText('Alice')).not.toBeInTheDocument())
+    expect(screen.getByText('No open tabs.')).toBeInTheDocument()
+  })
+
   it('prints only the tabs with money owing', async () => {
     render(<TabsPage />)
     await waitFor(() => screen.getByRole('button', { name: /print tabs/i }))
