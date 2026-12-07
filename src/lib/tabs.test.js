@@ -16,7 +16,7 @@ import { db } from './db'
 import {
   canUnblockTabs,
   fetchOpenTabs, fetchTabOrders, adjustTabBalance, removeOrderFromTab, applyTabDelta,
-  tabStanding, fetchTabAges, setTabBlocked, isTabBlocked, TAB_OVERDUE_DAYS, tabBlockAfterPayment,
+  tabStanding, fetchTabAges, setTabBlocked, TAB_OVERDUE_DAYS, tabBlockAfterPayment,
   fetchTabStanding, queuedTabTotal, bumpCachedTabBalance, setTabLimit,
 } from './tabs'
 
@@ -415,18 +415,6 @@ describe('setTabBlocked', () => {
   })
 })
 
-describe('isTabBlocked', () => {
-  it('returns the live flag', async () => {
-    supabase.__configure({ members: { data: { tab_blocked: true } } })
-    expect(await isTabBlocked('m1')).toBe(true)
-  })
-
-  it('does not block the sale when the lookup fails', async () => {
-    supabase.__configure({ members: { data: null, error: { message: 'offline' } } })
-    expect(await isTabBlocked('m1')).toBe(false)
-  })
-})
-
 describe('tabBlockAfterPayment', () => {
   const blocked = { id: 'm1', name: 'Alice', tab_blocked: true }
 
@@ -434,7 +422,7 @@ describe('tabBlockAfterPayment', () => {
     supabase.__configure({ members: { data: { tab_blocked: false } } })
     expect(await tabBlockAfterPayment(blocked, 0)).toBe('lifted')
     const chain = supabase.__chain('members')
-    // NOT the bare 'tab_blocked' isTabBlocked asks for: the service worker
+    // NOT a column list fetchTabStanding asks for before a tab sale: the service worker
     // caches Supabase GETs by URL, and a stale answer to that request must
     // never be served for this one.
     expect(chain.select).toHaveBeenCalledWith('tab_blocked, tab_balance')

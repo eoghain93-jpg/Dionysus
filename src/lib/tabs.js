@@ -116,23 +116,6 @@ export async function canUnblockTabs(staff_id) {
   }
 }
 
-// Fresh check right before a tab sale: the member on the order may have
-// been looked up before another till blocked them. Never throws and never
-// blocks on a failed lookup — a network blip must not stop a sale.
-export async function isTabBlocked(member_id) {
-  try {
-    const { data, error } = await supabase
-      .from('members')
-      .select('tab_blocked')
-      .eq('id', member_id)
-      .single()
-    if (error) return false
-    return !!data?.tab_blocked
-  } catch {
-    return false
-  }
-}
-
 // Fresh read right before a tab sale: is the tab blocked, what does it
 // stand at, and is there a limit on it (members.tab_limit, set by Admin or
 // Nikki). The member on the order may have been looked up before another
@@ -229,10 +212,12 @@ export async function setTabLimit(member_id, limit) {
 //
 // The select is 'tab_blocked, tab_balance' ON PURPOSE, although only
 // tab_blocked is read. The service worker caches Supabase GETs by URL
-// (NetworkFirst, vite.config.js), and isTabBlocked above asks for
-// 'tab_blocked' alone before every tab sale. Asking the identical question
-// here could be answered, on a slow connection, with "blocked" cached from
-// before the payment. A different column list is a different URL.
+// (NetworkFirst, vite.config.js), and fetchTabStanding above reads the
+// same member before every tab sale. Asking the identical question here
+// could be answered, on a slow connection, with "blocked" cached from
+// before the payment. fetchTabStanding never asks for exactly this column
+// list ('tab_blocked, tab_balance, tab_limit', or 'tab_balance,
+// tab_blocked' on an old database), so this is always a different URL.
 export async function tabBlockAfterPayment(member, newBalance) {
   if (!member?.tab_blocked || !(Number(newBalance) <= 0)) return null
   const lookup = (async () => {
