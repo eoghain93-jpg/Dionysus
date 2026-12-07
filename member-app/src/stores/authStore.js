@@ -37,11 +37,21 @@ export const useAuthStore = create((set) => ({
   },
 }))
 
+const MEMBER_FIELDS = 'id, name, membership_number, membership_tier, tab_balance, email'
+
 async function fetchMember(authUserId) {
-  const { data } = await supabase
+  const read = columns => supabase
     .from('members')
-    .select('id, name, membership_number, membership_tier, tab_balance, email')
+    .select(columns)
     .eq('auth_user_id', authUserId)
     .single()
+
+  // tab_blocked / tab_block_auto drive the one line on My Tab. This app can
+  // be deployed before the database has tab_block_auto: any failure of the
+  // fuller read is retried with the columns that have always been there,
+  // so a member is never locked out of the app over a missing column.
+  const full = await read(`${MEMBER_FIELDS}, tab_blocked, tab_block_auto`)
+  if (!full.error) return full.data
+  const { data } = await read(MEMBER_FIELDS)
   return data
 }
