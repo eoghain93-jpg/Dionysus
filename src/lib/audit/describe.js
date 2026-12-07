@@ -191,6 +191,8 @@ const FIELD_LABELS = {
   tab_blocked_by: 'who blocked the tab',
   tab_block_auto: 'automatic tab block',
   tab_auto_unblocked_at: 'time the tab unblocked itself',
+  tab_limit: 'tab limit',
+  can_unblock_tabs: 'permission to unblock tabs and set limits',
   prev_last_settled_at: 'tab payment before that',
   payment_method: 'payment type',
   total_amount: 'total',
@@ -989,6 +991,9 @@ function stockRow(entry, ctx) {
   return null
 }
 
+// Is a tab limit set? (Zero is a limit; no limit is stored as nothing.)
+const hasLimit = value => value !== null && value !== undefined
+
 function memberRow(entry, ctx) {
   const before = asObj(entry.old)
   const after = asObj(entry.new)
@@ -1046,6 +1051,12 @@ function memberRow(entry, ctx) {
         return after.tab_blocked ? 'tab blocked' : 'tab unblocked'
       case 'tab_balance':
         return `tab from ${money(before.tab_balance)} to ${money(after.tab_balance)}`
+      case 'tab_limit':
+        return hasLimit(after.tab_limit) ? `tab limit set to ${money(after.tab_limit)}` : 'tab limit removed'
+      case 'can_unblock_tabs':
+        return after.can_unblock_tabs
+          ? 'allowed to unblock tabs and set tab limits'
+          : 'no longer allowed to unblock tabs or set tab limits'
       case 'membership_tier':
         return `membership type from ${TIER_WORDS[before.membership_tier] ?? before.membership_tier} to ${TIER_WORDS[after.membership_tier] ?? after.membership_tier}`
       case 'active':
@@ -1078,6 +1089,28 @@ function memberRow(entry, ctx) {
           ? 'The till now refuses to put more drinks on this tab (cash or card only) until it is unblocked'
           : 'Drinks can go on this tab again'],
         category: 'tabs',
+      }
+    }
+    // A spending limit on one member's tab, set through set_tab_limit by
+    // Admin or Nikki. No limit is stored as nothing at all; zero is a limit.
+    if (key === 'tab_limit') {
+      const tab = `${possessive(safeName)} tab`
+      const title = !hasLimit(after.tab_limit) ? `Removed the limit on ${tab}`
+        : !hasLimit(before.tab_limit) ? `Set a ${money(after.tab_limit)} limit on ${tab}`
+        : `Changed the limit on ${tab} from ${money(before.tab_limit)} to ${money(after.tab_limit)}`
+      return {
+        title,
+        lines: [hasLimit(after.tab_limit)
+          ? 'The till refuses a tab sale that would take this tab over the limit (cash or card instead). Paying the tab off is never stopped'
+          : 'Drinks can go on this tab without a limit again'],
+        category: 'tabs',
+      }
+    }
+    if (key === 'can_unblock_tabs') {
+      return {
+        title: after.can_unblock_tabs
+          ? `Allowed ${safeName} to unblock tabs and set tab limits`
+          : `Stopped ${safeName} unblocking tabs and setting tab limits`,
       }
     }
     if (key === 'tab_balance') {
@@ -2080,6 +2113,31 @@ function describeEvent(entry, ctx) {
       const who = memberFrom(d, ctx)
       return out(`Refused to put ${has(d, 'total') ? `${money(d.total)} ` : 'a sale '}on ${who ? `${possessive(who)} tab` : 'a tab'} — the tab is blocked`,
         ['Nothing was charged; the till asked for cash or card instead'])
+    }
+    case 'tab.sale_refused_over_limit': {
+      const who = memberFrom(d, ctx)
+      return out(`Refused to put ${has(d, 'total') ? `${money(d.total)} ` : 'a sale '}on ${who ? `${possessive(who)} tab` : 'a tab'} — it would go over the ${has(d, 'limit') ? `${money(d.limit)} ` : ''}limit`,
+        [
+          ...(has(d, 'balance') && has(d, 'would_be')
+            ? [`The tab stood at ${money(d.balance)}; this would have taken it to ${money(d.would_be)}`]
+            : []),
+          'Nothing was charged; the till asked for cash or card instead',
+        ])
+    }
+    // Adjust Tab > Add on a tab that was blocked, or past its limit. It is
+    // allowed (corrections must stay possible), and reported so it is seen.
+    case 'tab.added_despite_restriction': {
+      const who = memberFrom(d, ctx)
+      const limit = has(d, 'limit') ? `${money(d.limit)} ` : ''
+      const why = d.blocked ? ', which is blocked'
+        : d.over_limit ? `, taking it over its ${limit}limit`
+        : ''
+      return out(`Added ${has(d, 'amount') ? `${money(d.amount)} ` : 'an amount '}by hand to ${who ? `${possessive(who)} tab` : 'a tab'}${why}`,
+        [
+          ...(d.blocked && d.over_limit ? [`It is also over its ${limit}limit`] : []),
+          ...(has(d, 'balance_after') ? [`The tab now stands at ${money(d.balance_after)}`] : []),
+          ...(d.reason ? [`Reason given: ${d.reason}`] : []),
+        ])
     }
     case 'tab.order_removed': {
       const who = memberFrom(d, ctx)
