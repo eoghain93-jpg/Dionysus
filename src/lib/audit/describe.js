@@ -189,6 +189,8 @@ const FIELD_LABELS = {
   tab_blocked: 'tab block',
   tab_blocked_at: 'time the tab was blocked',
   tab_blocked_by: 'who blocked the tab',
+  tab_block_auto: 'automatic tab block',
+  tab_auto_unblocked_at: 'time the tab unblocked itself',
   prev_last_settled_at: 'tab payment before that',
   payment_method: 'payment type',
   total_amount: 'total',
@@ -1010,8 +1012,34 @@ function memberRow(entry, ctx) {
   if (entry.action !== 'update') return null
 
   const keys = changedKeys(entry)
-  const quiet = ['last_settled_at', 'tab_blocked_at', 'tab_blocked_by']
+  const quiet = ['last_settled_at', 'tab_blocked_at', 'tab_blocked_by', 'tab_block_auto', 'tab_auto_unblocked_at']
   const main = keys.filter(k => !quiet.includes(k))
+
+  // An automatic block lifting itself. Whatever cleared the tab and the
+  // unblock are one change to the row, made by the database trigger
+  // members_tab_auto_unblock; tab_auto_unblocked_at is only ever stamped
+  // by that trigger (a till cannot write it), which tells this apart from
+  // Admin or Nikki pressing Unblock.
+  if (keys.includes('tab_blocked') && after.tab_blocked === false && after.tab_auto_unblocked_at) {
+    // Only settle_tab (the till) and record_tab_payment (the members' app)
+    // take money. Anything else that reached zero was an adjustment or a
+    // removed drink, which any member of staff can do: it must not read as
+    // a payment.
+    const via = String(entry.via ?? '')
+    const paid = via.includes('settle_tab') || via.includes('record_tab_payment')
+    return {
+      title: paid
+        ? `${possessive(safeName)} tab unblocked itself — paid in full`
+        : `${possessive(safeName)} tab unblocked itself — brought to £0 without a payment`,
+      lines: [
+        ...(keys.includes('tab_balance') ? [`Tab from ${money(before.tab_balance)} to ${money(after.tab_balance)}`] : []),
+        paid
+          ? 'It had been blocked automatically; drinks can go on this tab again'
+          : 'It had been blocked automatically. The balance was adjusted or a drink was removed, not paid; drinks can go on this tab again',
+      ],
+      category: 'tabs',
+    }
+  }
   const part = key => {
     switch (key) {
       case 'tab_blocked':
@@ -1031,6 +1059,19 @@ function memberRow(entry, ctx) {
   if (main.length === 1) {
     const key = main[0]
     if (key === 'tab_blocked') {
+      // Blocked by the system (the one-off job of 10 December 2026), or put
+      // back by undoing the payment that had lifted such a block.
+      if (after.tab_blocked && after.tab_block_auto === true) {
+        const undone = String(entry.via ?? '').includes('undo_tab_settlement')
+        return {
+          title: `${possessive(safeName)} tab was blocked automatically`,
+          lines: [
+            ...(undone ? ['Put back because the payment that had cleared it was undone'] : []),
+            'The till refuses to put more drinks on this tab (cash or card only). The block lifts by itself when the tab is paid in full',
+          ],
+          category: 'tabs',
+        }
+      }
       return {
         title: `${after.tab_blocked ? 'Blocked' : 'Unblocked'} ${possessive(safeName)} tab`,
         lines: [after.tab_blocked
