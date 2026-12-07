@@ -30,6 +30,7 @@ describe('MyTabPage — blocked tab', () => {
     renderPage({ id: 'm1', name: 'Jane', tab_balance: 0, tab_blocked: true, tab_block_auto: false })
     expect(screen.getByRole('status')).toHaveTextContent(
       'Your tab is blocked. Please speak to a member of staff at the bar.')
+    expect(screen.queryByText('Your tab is all clear!')).not.toBeInTheDocument()
   })
 
   it('says nothing about blocks when the tab is not blocked', () => {

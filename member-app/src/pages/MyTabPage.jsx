@@ -66,7 +66,7 @@ export default function MyTabPage() {
             {error && <p className="text-red-400 text-sm mt-3">{error}</p>}
           </>
         ) : (
-          <p className="text-slate-400 text-sm">Your tab is all clear!</p>
+          !member.tab_blocked && <p className="text-slate-400 text-sm">Your tab is all clear!</p>
         )}
       </div>
     </div>
