@@ -9,13 +9,13 @@ import { supabase } from './supabase'
 import {
   canUnblockTabs,
   fetchOpenTabs, fetchTabOrders, adjustTabBalance, removeOrderFromTab, applyTabDelta,
-  tabStanding, fetchTabAges, setTabBlocked, isTabBlocked, TAB_OVERDUE_DAYS,
+  tabStanding, fetchTabAges, setTabBlocked, isTabBlocked, TAB_OVERDUE_DAYS, tabBlockAfterPayment,
 } from './tabs'
 
 beforeEach(() => supabase.__reset())
 
 describe('fetchOpenTabs', () => {
-  it('returns members with tab_balance > 0 ordered by balance desc', async () => {
+  it('asks for tabs with money owing OR blocked, ordered by balance desc', async () => {
     const members = [
       { id: 'm1', name: 'Alice', tab_balance: 15.50, membership_number: 'M0001' },
       { id: 'm2', name: 'Bob', tab_balance: 8.00, membership_number: 'M0002' },
@@ -25,10 +25,30 @@ describe('fetchOpenTabs', () => {
     const result = await fetchOpenTabs()
     const chain = supabase.__chain('members')
     expect(supabase.from).toHaveBeenCalledWith('members')
-    expect(chain.gt).toHaveBeenCalledWith('tab_balance', 0)
+    expect(chain.or).toHaveBeenCalledWith('tab_balance.gt.0,tab_blocked.eq.true')
+    expect(chain.gt).not.toHaveBeenCalled()
     expect(chain.order).toHaveBeenCalledWith('tab_balance', { ascending: false })
     expect(result.map(m => m.id)).toEqual(['m1', 'm2'])
     expect(result[0]).toMatchObject({ name: 'Alice', tab_balance: 15.50 })
+  })
+
+  it('keeps a blocked tab that has been paid off, and says which blocks are automatic', async () => {
+    supabase.__configure({
+      members: {
+        data: [
+          { id: 'm1', name: 'Alice', tab_balance: 15.50, tab_blocked: true, tab_block_auto: true },
+          { id: 'm2', name: 'Bob', tab_balance: 0, tab_blocked: true, tab_block_auto: false },
+          { id: 'm3', name: 'Cara', tab_balance: 4.00 },
+        ],
+      },
+    })
+
+    const result = await fetchOpenTabs()
+    expect(result.map(m => m.id)).toEqual(['m1', 'm2', 'm3'])
+    expect(result[0]).toMatchObject({ tab_blocked: true, tab_block_auto: true })
+    expect(result[1]).toMatchObject({ tab_balance: 0, tab_blocked: true, tab_block_auto: false })
+    // A database without the column yet: never undefined.
+    expect(result[2]).toMatchObject({ tab_blocked: false, tab_block_auto: false })
   })
 
   it('adds how long each tab has gone unpaid and whether it is blocked', async () => {
@@ -391,6 +411,57 @@ describe('isTabBlocked', () => {
   it('does not block the sale when the lookup fails', async () => {
     supabase.__configure({ members: { data: null, error: { message: 'offline' } } })
     expect(await isTabBlocked('m1')).toBe(false)
+  })
+})
+
+describe('tabBlockAfterPayment', () => {
+  const blocked = { id: 'm1', name: 'Alice', tab_blocked: true }
+
+  it('says the block lifted when the database no longer has the tab blocked', async () => {
+    supabase.__configure({ members: { data: { tab_blocked: false } } })
+    expect(await tabBlockAfterPayment(blocked, 0)).toBe('lifted')
+    const chain = supabase.__chain('members')
+    // NOT the bare 'tab_blocked' isTabBlocked asks for: the service worker
+    // caches Supabase GETs by URL, and a stale answer to that request must
+    // never be served for this one.
+    expect(chain.select).toHaveBeenCalledWith('tab_blocked, tab_balance')
+    expect(chain.eq).toHaveBeenCalledWith('id', 'm1')
+  })
+
+  it('says the tab is still blocked when a block set by staff remains', async () => {
+    supabase.__configure({ members: { data: { tab_blocked: true } } })
+    expect(await tabBlockAfterPayment(blocked, 0)).toBe('still_blocked')
+  })
+
+  it('has nothing to say, and asks nothing, when the tab was not blocked', async () => {
+    expect(await tabBlockAfterPayment({ id: 'm1', tab_blocked: false }, 0)).toBeNull()
+    expect(await tabBlockAfterPayment(null, 0)).toBeNull()
+    expect(supabase.from).not.toHaveBeenCalled()
+  })
+
+  it('has nothing to say after a part payment, or when the new balance is unknown', async () => {
+    expect(await tabBlockAfterPayment(blocked, 12.5)).toBeNull()
+    expect(await tabBlockAfterPayment(blocked, undefined)).toBeNull()
+    expect(await tabBlockAfterPayment(blocked, NaN)).toBeNull()
+    expect(supabase.from).not.toHaveBeenCalled()
+  })
+
+  it('says nothing rather than guess when the lookup fails', async () => {
+    supabase.__configure({ members: { data: null, error: { message: 'offline' } } })
+    expect(await tabBlockAfterPayment(blocked, 0)).toBeNull()
+  })
+
+  it('gives up rather than hold up the receipt when the lookup stalls', async () => {
+    vi.useFakeTimers()
+    try {
+      // A request that never answers.
+      supabase.from.mockReturnValueOnce({ select: () => ({ eq: () => ({ single: () => new Promise(() => {}) }) }) })
+      const answer = tabBlockAfterPayment(blocked, 0)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(await answer).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

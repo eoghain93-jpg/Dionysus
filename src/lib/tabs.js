@@ -6,6 +6,11 @@ import { selectMembers } from './members'
 // it (or, if nothing has ever been paid, since the tab was opened).
 export const TAB_OVERDUE_DAYS = 14
 
+// How long tabBlockAfterPayment waits for its answer. Long enough for a
+// healthy connection, short enough that a stalled one does not hold up the
+// drawer or the sale.
+const BLOCK_LOOKUP_MS = 3000
+
 const DAY_MS = 24 * 60 * 60 * 1000
 
 // Whole days since the member last paid towards their tab. `unpaidSince`
@@ -36,15 +41,20 @@ export async function fetchTabAges(member_id = null) {
 
 // Tab state is stored as a denormalized `tab_balance` column on the `members` table.
 // A positive balance means the member has an open tab. Each tab is returned
-// with how long it has gone unpaid (`days`, `overdue`) and whether staff
-// have blocked it (`tab_blocked`).
+// with how long it has gone unpaid (`days`, `overdue`), whether it is
+// blocked (`tab_blocked`) and whether that block is automatic
+// (`tab_block_auto`: it lifts itself when the tab is paid in full).
+//
+// Blocked members with NOTHING owing are listed too. An automatic block
+// has lifted by then, so these are blocks set by staff on a tab that has
+// since been paid off: the list of tabs waiting for Admin or Nikki.
 export async function fetchOpenTabs() {
   // Named columns (never the PIN hash); falls back to '*' on a database
   // that hasn't had a listed column added yet, so the Tabs page still loads.
   const { data, error } = await selectMembers(columns => supabase
     .from('members')
     .select(columns)
-    .gt('tab_balance', 0)
+    .or('tab_balance.gt.0,tab_blocked.eq.true')
     .order('tab_balance', { ascending: false }))
   if (error) throw error
   const tabs = data ?? []
@@ -61,6 +71,7 @@ export async function fetchOpenTabs() {
   return tabs.map(m => ({
     ...m,
     tab_blocked: !!m.tab_blocked,
+    tab_block_auto: !!m.tab_block_auto,
     ...(ages[m.id] ?? { unpaid_since: null, last_paid_at: null, days: null, overdue: false }),
   }))
 }
@@ -117,6 +128,51 @@ export async function isTabBlocked(member_id) {
     return !!data?.tab_blocked
   } catch {
     return false
+  }
+}
+
+// After a payment on a BLOCKED tab that brought it to zero: what became of
+// the block? An automatic block lifts itself in the database
+// (members_tab_auto_unblock); one set by staff stays until Admin or Nikki
+// lifts it. settle_tab only returns the new balance, so this asks.
+//
+//   'lifted'         the tab is no longer blocked
+//   'still_blocked'  paid in full, and still blocked
+//   null             nothing to say: the tab was not blocked, money is
+//                    still owing, or the answer could not be had
+//
+// Never throws and never waits long: the payment has already been taken,
+// and neither a failed lookup nor a stalled one may get in the way of the
+// receipt, the cash drawer or the round. Messages for the two answers are
+// TAB_BLOCK_NOTICES in lib/tabBlock.js.
+//
+// The select is 'tab_blocked, tab_balance' ON PURPOSE, although only
+// tab_blocked is read. The service worker caches Supabase GETs by URL
+// (NetworkFirst, vite.config.js), and isTabBlocked above asks for
+// 'tab_blocked' alone before every tab sale. Asking the identical question
+// here could be answered, on a slow connection, with "blocked" cached from
+// before the payment. A different column list is a different URL.
+export async function tabBlockAfterPayment(member, newBalance) {
+  if (!member?.tab_blocked || !(Number(newBalance) <= 0)) return null
+  const lookup = (async () => {
+    try {
+      const { data, error } = await supabase
+        .from('members')
+        .select('tab_blocked, tab_balance')
+        .eq('id', member.id)
+        .single()
+      if (error || !data) return null
+      return data.tab_blocked ? 'still_blocked' : 'lifted'
+    } catch {
+      return null
+    }
+  })()
+  let timer
+  const giveUp = new Promise(resolve => { timer = setTimeout(() => resolve(null), BLOCK_LOOKUP_MS) })
+  try {
+    return await Promise.race([lookup, giveUp])
+  } finally {
+    clearTimeout(timer)
   }
 }
 
