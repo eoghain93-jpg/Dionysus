@@ -518,7 +518,7 @@ describe('TabsPage overdue tabs and blocking', () => {
     fireEvent.click(screen.getByText('Bob'))
     fireEvent.click(await screen.findByRole('button', { name: 'Unblock tab for Bob' }))
     await waitFor(() => {
-      expect(useToastStore.getState().toasts.some(t => t.message === 'Only Admin or Nikki can unblock a tab')).toBe(true)
+      expect(useToastStore.getState().toasts.some(t => t.message === 'Only Admin or Nikki can unblock a tab — if that is you, sign out and sign in again with your PIN')).toBe(true)
     })
   })
 })

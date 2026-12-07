@@ -157,7 +157,9 @@ export default function TabsPage() {
     } catch (err) {
       console.error('Failed to update tab block:', err)
       useToastStore.getState().addToast(
-        err?.code === '42501' ? 'Only Admin or Nikki can unblock a tab' : 'Could not update the tab block — try again',
+        err?.code === '42501'
+          ? 'Only Admin or Nikki can unblock a tab — if that is you, sign out and sign in again with your PIN'
+          : 'Could not update the tab block — try again',
         'error'
       )
     } finally {
