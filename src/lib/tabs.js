@@ -1,6 +1,8 @@
 // src/lib/tabs.js
 import { supabase } from './supabase'
+import { db } from './db'
 import { selectMembers } from './members'
+import { hasTabLimit, tabAfterSale } from './tabLimit'
 
 // A tab counts as overdue once this many days pass with no payment towards
 // it (or, if nothing has ever been paid, since the tab was opened).
@@ -129,6 +131,85 @@ export async function isTabBlocked(member_id) {
   } catch {
     return false
   }
+}
+
+// Fresh read right before a tab sale: is the tab blocked, what does it
+// stand at, and is there a limit on it (members.tab_limit, set by Admin or
+// Nikki). The member on the order may have been looked up before another
+// till blocked them, took a payment or rang another round.
+//
+// (Not to be confused with tabStanding above, which is how long a tab has
+// gone unpaid.)
+//
+//   { tab_blocked, tab_balance, tab_limit }   tab_limit null = no limit
+//   null                                      the read failed
+//
+// Never throws. On null the caller uses the member row it already has:
+// a network blip must neither stop a sale nor skip the check. On a
+// database that has no tab_limit column yet (this bundle can reach a till
+// before the migration lands) it asks again without it and answers "no
+// limit", which leaves the block check working exactly as before.
+export async function fetchTabStanding(member_id) {
+  const read = columns => supabase.from('members').select(columns).eq('id', member_id).single()
+  try {
+    let { data, error } = await read('tab_blocked, tab_balance, tab_limit')
+    // Columns in this order on purpose. The service worker caches Supabase
+    // GETs by URL, and 'tab_blocked, tab_balance' is the request
+    // tabBlockAfterPayment makes after a payment: a refused sale's answer
+    // cached under that URL could be served back to it as "still blocked".
+    if (isMissingColumn(error)) ({ data, error } = await read('tab_balance, tab_blocked'))
+    if (error || !data) return null
+    return {
+      tab_blocked: !!data.tab_blocked,
+      tab_balance: Number(data.tab_balance) || 0,
+      tab_limit: hasTabLimit(data.tab_limit) ? Number(data.tab_limit) : null,
+    }
+  } catch {
+    return null
+  }
+}
+
+// Tab sales this till has rung for a member and not yet sent (the offline
+// queue, db.pendingOrders: see saveOrder in lib/orders.js). The server
+// knows nothing of them, so they are in no balance it has given us; the
+// limit check adds them on. Never throws: 0 when the queue cannot be read.
+export async function queuedTabTotal(member_id) {
+  try {
+    const pending = await db.pendingOrders.toArray()
+    return pending.reduce(
+      (sum, { order }) => (order?.member_id === member_id && order?.payment_method === 'tab'
+        ? tabAfterSale(sum, order.total_amount)
+        : sum),
+      0,
+    )
+  } catch {
+    return 0
+  }
+}
+
+// After a tab sale the SERVER has accepted, add it to this till's cached
+// copy of the member (db.members), so that if the till then goes offline
+// the next round is checked against a balance that includes this one.
+// Only for sales saved online: a sale that went to the offline queue is
+// counted from the queue instead (queuedTabTotal), and doing both would
+// count it twice. Never throws; the cache is only a fallback.
+export async function bumpCachedTabBalance(member_id, amount) {
+  try {
+    const row = await db.members.get(member_id)
+    if (!row) return
+    await db.members.put({ ...row, tab_balance: tabAfterSale(row.tab_balance, amount) })
+  } catch {
+    // no local cache, or it cannot be written
+  }
+}
+
+// Set, change or (limit = null) remove a member's tab limit, in pounds.
+// Goes through the set_tab_limit RPC, which only lets Admin and Nikki
+// (members.can_unblock_tabs) do it, from a PIN-verified staff session.
+// Throws the database's error: code '42501' means "not allowed".
+export async function setTabLimit(member_id, limit) {
+  const { error } = await supabase.rpc('set_tab_limit', { p_member_id: member_id, p_limit: limit })
+  if (error) throw error
 }
 
 // After a payment on a BLOCKED tab that brought it to zero: what became of
