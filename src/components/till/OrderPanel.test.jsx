@@ -250,6 +250,56 @@ describe('OrderPanel tab standing', () => {
     expect(screen.getByText('No tab payment for 23 days')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Tab' })).toBeEnabled()
   })
+
+  it('disables Tab and says why when the round would take the tab over its limit', () => {
+    useTillStore.setState({ activeMember: { ...member, tab_limit: 25 } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Card' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Cash' })).toBeEnabled()
+    expect(screen.getByText('Over tab limit — take cash or card')).toBeInTheDocument()
+  })
+
+  it('allows a round that lands exactly on the limit', () => {
+    useTillStore.setState({ activeMember: { ...member, tab_limit: 25.5 } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeEnabled()
+    expect(screen.queryByText('Over tab limit — take cash or card')).not.toBeInTheDocument()
+  })
+
+  it('shows the limit beside the tab balance', () => {
+    useTillStore.setState({ activeMember: { ...member, tab_limit: 50 } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.getByText('of £50.00 limit')).toBeInTheDocument()
+  })
+
+  it('shows the limit even when nothing is owed yet', () => {
+    useTillStore.setState({ activeMember: { ...member, tab_balance: 0, tab_limit: 30 } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.getByText('of £30.00 limit')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeEnabled()
+  })
+
+  it('says nothing about a limit for a member who has none', () => {
+    useTillStore.setState({ activeMember: { ...member, tab_limit: null } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.queryByText(/of £.* limit/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeEnabled()
+  })
+
+  it('does not warn about the limit before anything is on the order', () => {
+    useTillStore.setState({ orderItems: [], activeMember: { ...member, tab_balance: 40, tab_limit: 30 } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.queryByText('Over tab limit — take cash or card')).not.toBeInTheDocument()
+  })
+
+  it('a blocked tab is worded as blocked, not as over its limit', () => {
+    useTillStore.setState({ activeMember: { ...member, tab_blocked: true, tab_limit: 5 } })
+    render(<OrderPanel onCheckout={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeDisabled()
+    expect(screen.getByText('Take cash or card for this sale')).toBeInTheDocument()
+    expect(screen.queryByText('Over tab limit — take cash or card')).not.toBeInTheDocument()
+  })
 })
 
 describe('OrderPanel order controls', () => {
