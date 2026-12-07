@@ -191,7 +191,7 @@ describe('staff PIN hashes never reach the till\'s local cache', () => {
     const asked = supabase.__chain('members', 0).select.mock.calls[0][0]
     expect(asked).toBe(MEMBER_COLUMNS)
     expect(asked).not.toMatch(/pin_hash|\*/)
-    for (const column of ['id', 'name', 'membership_number', 'tab_balance', 'tab_blocked', 'tab_block_auto', 'renewal_date', 'active']) {
+    for (const column of ['id', 'name', 'membership_number', 'tab_balance', 'tab_blocked', 'tab_block_auto', 'tab_limit', 'renewal_date', 'active']) {
       expect(asked.split(', ')).toContain(column)
     }
   })
