@@ -1,12 +1,13 @@
 import { useState, useEffect } from 'react'
-import { Banknote, CreditCard, Receipt, Plus, Minus, ChevronDown, Clock, Lock, Check } from 'lucide-react'
+import { Banknote, CreditCard, Receipt, Plus, Minus, ChevronDown, Clock, Lock, Check, Gift } from 'lucide-react'
 import { useTillStore } from '../../stores/tillStore'
 import { useSyncStore } from '../../stores/syncStore'
 import { logEvent } from '../../lib/audit/log'
 import CashPaymentModal from './CashPaymentModal'
 import OneMoreSettleModal from './OneMoreSettleModal'
 import BlurredAmount from '../ui/BlurredAmount'
-import { hasTabLimit, wouldExceedTabLimit, OVER_LIMIT_HINT } from '../../lib/tabLimit'
+import { hasTabLimit, effectiveTabLimit, wouldExceedTabLimit, OVER_LIMIT_HINT } from '../../lib/tabLimit'
+import { STATUS_LABELS, STATUS_COLOURS, isRewardEligible, keepLevelNote } from '../../lib/loyalty'
 
 // How long "Confirm void" stays armed before it quietly stands down.
 const VOID_ARM_MS = 3000
@@ -28,6 +29,7 @@ function lineDetail(line) {
     value: money(line.quantity * line.unit_price),
     ...(line.bundle_price_applied ? { bundle: true } : {}),
     ...(line.staff_credit_for ? { for_staff: line.staff_credit_name } : {}),
+    ...(line.reward ? { loyalty_reward: true, worth: line.reward_value } : {}),
   }
 }
 
@@ -58,7 +60,7 @@ export default function OrderPanel({
 }) {
   const {
     orderItems, activeMember, activeMemberTab, clearMember, updateQuantity, getTotal, clearOrder,
-    parkedOrders, parkOrder, resumeOrder, lastSale,
+    parkedOrders, parkOrder, resumeOrder, lastSale, activeMemberLoyalty: loyalty, applyReward, removeReward,
   } = useTillStore()
   const [paying, setPaying] = useState(false)
   const [showCashModal, setShowCashModal] = useState(false)
@@ -68,6 +70,8 @@ export default function OrderPanel({
   // cleared when the sale completes, while the screen may still be showing
   // the change to give.
   const [settleMember, setSettleMember] = useState(null)
+  // Choosing which line the member's loyalty reward pays for.
+  const [pickingReward, setPickingReward] = useState(false)
   const isOnline = useSyncStore(s => s.isOnline)
   const total = getTotal()
   const tabBlocked = !!activeMember?.tab_blocked
@@ -76,17 +80,31 @@ export default function OrderPanel({
   // Judged here from the member row already on the order, so it is instant
   // and works offline; the check that decides is in TillPage.handleCheckout,
   // which also asks the server and counts sales this till has not sent yet.
-  const tabLimit = activeMember?.tab_limit
+  // Their own limit, else the one that comes with their loyalty level.
+  const tabLimit = effectiveTabLimit(activeMember?.tab_limit, loyalty)
   const overLimit = !tabBlocked && hasItems && wouldExceedTabLimit(activeMember?.tab_balance, total, tabLimit)
   const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0)
   // "One more and settle": offered whenever the member on the sale owes
   // something (the whole tab, or part of it, chosen on the settle screen). Settling writes straight to the database, so it needs the
   // till online; a blocked tab can still be paid off this way.
   const canSettle = !!onSettleAndPay && !!activeMember && Number(activeMember.tab_balance) > 0
+  // Loyalty (lib/loyalty.js). A reward is used on a plain payment only: it
+  // is checked by the database at the moment of paying, and "one more and
+  // settle" has already taken the tab payment by then.
+  const rewardLine = orderItems.find(i => i.reward)
+  const rewardReady = !!loyalty && loyalty.rewards_available > 0
+  // A day earns its stamp once the member has spent MORE than min_spend.
+  const minSpend = Number(loyalty?.min_spend) || 0
+  const stampNote = !loyalty ? ''
+    : loyalty.visited_today ? 'Stamped today'
+    : (Number(loyalty.spent_today) || 0) + total > minSpend ? 'This sale adds a stamp'
+    : `Over £${minSpend.toFixed(2)} today for a stamp`
+  const rewardChoices = rewardReady && !rewardLine ? orderItems.filter(i => isRewardEligible(i, loyalty)) : []
   const hint = tabBlocked ? 'Take cash or card for this sale'
     : overLimit ? OVER_LIMIT_HINT
     : !activeMember ? 'Add a member to use Tab'
     : canSettle && !isOnline ? 'Settling a tab needs the till online'
+    : canSettle && rewardLine ? 'Take the reward off to settle the tab in one go'
     : ''
   // The "Sale complete" note belongs to the customer just served. Once someone
   // else is put on the sale it goes: left up, it shows the last person's name
@@ -102,6 +120,7 @@ export default function OrderPanel({
     return () => clearTimeout(timer)
   }, [voidArmed])
   useEffect(() => { setVoidArmed(false) }, [orderItems])
+  useEffect(() => { if (rewardChoices.length < 2) setPickingReward(false) }, [rewardChoices.length])
 
   // What the member has saved against standard prices on this order.
   const saving = orderItems.reduce((sum, item) => {
@@ -184,6 +203,30 @@ export default function OrderPanel({
       })
     }
     logEvent('cart.order_resumed', { park_id: id, label: parked.label, ...orderDetail(parked.items, parked.member) })
+  }
+
+  // The reward goes on one item. With one item it could go on, it goes
+  // straight on; with several, staff pick. Nothing is used up until the
+  // sale is paid, so this is logged as a till action like other order edits.
+  function handleUseReward(line) {
+    if (!line) {
+      if (rewardChoices.length === 1) handleUseReward(rewardChoices[0])
+      else if (rewardChoices.length > 1) setPickingReward(true)
+      return
+    }
+    setPickingReward(false)
+    if (applyReward(line)) {
+      logEvent('cart.reward_applied', {
+        member_id: activeMember?.id ?? null, member_name: activeMember?.name ?? null,
+        product: line.name, value: money(line.unit_price),
+      })
+    }
+  }
+
+  function handleRemoveReward() {
+    if (!rewardLine) return
+    removeReward()
+    logEvent('cart.reward_removed', { member_id: activeMember?.id ?? null, product: rewardLine.reward_restore?.name ?? rewardLine.name })
   }
 
   function handleClearMember() {
@@ -316,6 +359,76 @@ export default function OrderPanel({
               <span>No tab payment for {activeMemberTab.days} days</span>
             </div>
           )}
+          {loyalty && (
+            <div className="mr-1.5 rounded-xl bg-[#121314] px-2.5 py-2 flex flex-col gap-1.5" data-testid="loyalty-card">
+              <div className="flex items-baseline gap-2 text-sm font-bold">
+                <span style={{ color: STATUS_COLOURS[loyalty.status] }}>{STATUS_LABELS[loyalty.status] ?? 'Member'}</span>
+                <span className="text-white">Stamps {loyalty.stamps}/{loyalty.stamps_per_card}</span>
+                <span className="ml-auto text-slate-400 font-semibold">
+                  {stampNote}
+                </span>
+              </div>
+              <div className="flex gap-1" aria-hidden="true">
+                {Array.from({ length: loyalty.stamps_per_card }, (_, n) => (
+                  <span
+                    key={n}
+                    className="flex-1 h-2.5 rounded-[4px]"
+                    style={n < loyalty.stamps
+                      ? { background: STATUS_COLOURS[loyalty.status] }
+                      : { border: '1px dashed #4A5057' }}
+                  />
+                ))}
+              </div>
+              {keepLevelNote(loyalty) && (
+                <p className="text-amber-300 text-[13px] font-bold" data-testid="loyalty-keep-level">{keepLevelNote(loyalty)}</p>
+              )}
+              {rewardLine ? (
+                <div className="flex items-center gap-2 text-sm font-bold text-emerald-300">
+                  <Gift size={15} aria-hidden="true" />
+                  <span className="flex-1">Reward on this order</span>
+                  <button
+                    onClick={handleRemoveReward}
+                    className="min-h-[44px] px-3 rounded-xl text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    Take off
+                  </button>
+                </div>
+              ) : rewardReady ? (
+                <>
+                  <button
+                    onClick={() => handleUseReward()}
+                    disabled={rewardChoices.length === 0 || !isOnline}
+                    className="min-h-[48px] rounded-xl bg-amber-300 hover:bg-amber-200 text-[#121314] text-[15px] font-extrabold
+                      flex items-center justify-center gap-2 transition-colors cursor-pointer
+                      disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Gift size={17} aria-hidden="true" />
+                    Reward ready — use it
+                  </button>
+                  {(rewardChoices.length === 0 || !isOnline) && (
+                    <p className="text-slate-400 text-[13px] font-semibold">
+                      {!isOnline
+                        ? 'Using a reward needs the till online'
+                        : `Add their drink first. One drink up to £${Number(loyalty.reward_max_value).toFixed(2)}.`}
+                    </p>
+                  )}
+                  {pickingReward && rewardChoices.map(line => (
+                    <button
+                      key={line.line_id ?? line.product_id}
+                      onClick={() => handleUseReward(line)}
+                      className="min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 px-3 text-left text-white text-[15px]
+                        font-bold flex items-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <span className="flex-1 truncate">{line.name}</span>
+                      <span className="text-slate-400">£{line.unit_price.toFixed(2)}</span>
+                    </button>
+                  ))}
+                </>
+              ) : loyalty.rewards_pending > 0 ? (
+                <p className="text-amber-300 text-[13px] font-bold">Card complete. Their reward is ready from tomorrow.</p>
+              ) : null}
+            </div>
+          )}
           {usual.length > 0 && onAddUsual && (
             <button
               onClick={onAddUsual}
@@ -399,14 +512,20 @@ export default function OrderPanel({
                 <button
                   onClick={() => handleQuantity(lineKey, item.quantity + 1)}
                   aria-label="Increase quantity"
+                  disabled={!!item.reward}
                   className="w-11 h-11 shrink-0 rounded-xl bg-slate-700 hover:bg-slate-600 active:scale-95
-                    text-white flex items-center justify-center transition-all duration-150 cursor-pointer"
+                    text-white flex items-center justify-center transition-all duration-150 cursor-pointer
+                    disabled:opacity-35 disabled:cursor-not-allowed"
                 >
                   <Plus size={18} aria-hidden="true" />
                 </button>
                 <div className="flex-1 min-w-0 pl-1">
                   <div className="text-white text-base font-semibold truncate">{item.name}</div>
-                  <div className="text-slate-400 text-[13px]">£{item.unit_price.toFixed(2)} each</div>
+                  {item.reward ? (
+                    <div className="text-emerald-300 text-[13px] font-semibold">On the house · worth £{item.reward_value.toFixed(2)}</div>
+                  ) : (
+                    <div className="text-slate-400 text-[13px]">£{item.unit_price.toFixed(2)} each</div>
+                  )}
                   {item.staff_credit_for && (
                     <div className="text-amber-400 text-xs font-medium">for {item.staff_credit_name} (staff)</div>
                   )}
@@ -463,7 +582,7 @@ export default function OrderPanel({
         {canSettle && (
           <button
             onClick={() => { setSettleMember(activeMember); setShowSettle(true) }}
-            disabled={paying || !hasItems || !isOnline}
+            disabled={paying || !hasItems || !isOnline || !!rewardLine}
             className="min-h-[56px] rounded-2xl border-[1.5px] border-amber-800 bg-slate-800 hover:bg-slate-700
               text-amber-300 text-[17px] font-extrabold transition-colors cursor-pointer active:scale-95
               disabled:opacity-35 disabled:cursor-not-allowed"

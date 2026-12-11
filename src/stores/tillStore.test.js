@@ -590,3 +590,58 @@ describe('undo, park and same again', () => {
     expect(useTillStore.getState().orderItems).toHaveLength(1)
   })
 })
+
+describe('loyalty reward on the order', () => {
+  const member = { id: 'm-1', name: 'Sam', tab_balance: 0 }
+  beforeEach(() => {
+    useTillStore.setState({ orderItems: [], activeMember: member, activeMemberLoyalty: { rewards_available: 1, reward_max_value: 5 } })
+  })
+
+  it('moves one unit to a free line that remembers its price', () => {
+    useTillStore.getState().addItem(mockProduct)
+    useTillStore.getState().addItem(mockProduct)
+    const [line] = useTillStore.getState().orderItems
+    expect(useTillStore.getState().applyReward(line)).toBe(true)
+    const items = useTillStore.getState().orderItems
+    expect(items).toHaveLength(2)
+    expect(items[0]).toMatchObject({ quantity: 1, unit_price: 4.5, subtotal: 4.5 })
+    expect(items[1]).toMatchObject({ reward: true, quantity: 1, unit_price: 0, subtotal: 0, reward_value: 4.5 })
+    expect(useTillStore.getState().getTotal()).toBeCloseTo(4.5)
+  })
+
+  it('allows only one reward a sale', () => {
+    useTillStore.getState().addItem(mockProduct)
+    useTillStore.getState().addItem(mockProduct)
+    useTillStore.getState().applyReward(useTillStore.getState().orderItems[0])
+    expect(useTillStore.getState().applyReward(useTillStore.getState().orderItems[0])).toBe(false)
+    expect(useTillStore.getState().orderItems.filter(i => i.reward)).toHaveLength(1)
+  })
+
+  it('charges for the item again when the reward is taken off', () => {
+    useTillStore.getState().addItem(mockProduct)
+    useTillStore.getState().applyReward(useTillStore.getState().orderItems[0])
+    useTillStore.getState().removeReward()
+    const items = useTillStore.getState().orderItems
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ name: 'Guinness', unit_price: 4.5, subtotal: 4.5, member_price_applied: true })
+    expect(items[0].reward).toBeUndefined()
+  })
+
+  it('takes the reward off when the member leaves the order', () => {
+    useTillStore.getState().addItem(mockProduct)
+    useTillStore.getState().applyReward(useTillStore.getState().orderItems[0])
+    useTillStore.getState().clearMember()
+    const state = useTillStore.getState()
+    expect(state.orderItems.some(i => i.reward)).toBe(false)
+    expect(state.orderItems[0].unit_price).toBe(4.5)
+    expect(state.activeMemberLoyalty).toBeNull()
+  })
+
+  it('does not let the free line be made two', () => {
+    useTillStore.getState().addItem(mockProduct)
+    useTillStore.getState().applyReward(useTillStore.getState().orderItems[0])
+    const reward = useTillStore.getState().orderItems.find(i => i.reward)
+    useTillStore.getState().updateQuantity(reward.line_id ?? reward.product_id, 2)
+    expect(useTillStore.getState().orderItems.find(i => i.reward).quantity).toBe(1)
+  })
+})

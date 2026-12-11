@@ -30,6 +30,9 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+        // The wallet card's stamp pictures are for Google and Apple to
+        // fetch, not for the till: keep them out of its offline cache.
+        globIgnores: ['wallet/**'],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/.*\.supabase\.co\/.*/i,

@@ -1,7 +1,8 @@
 // src/lib/tabLimit.js
 //
 // Tab limits (members.tab_limit): the most a member's tab may reach, set
-// by Admin or Nikki. No limit is stored as null.
+// by Admin or Nikki. No limit is stored as null. A member with no limit of
+// their own can get one from their loyalty level (effectiveTabLimit).
 //
 // Pure: no database client and no local cache, so any component can use it
 // and its tests need no mocks. The reads that feed it are in lib/tabs.js
@@ -18,6 +19,17 @@ const pence = amount => Math.round((Number(amount) || 0) * 100)
 /** Is a limit set? null, undefined, '' and anything that is not a number mean no limit. Zero is a limit. */
 export function hasTabLimit(limit) {
   return limit !== null && limit !== undefined && limit !== '' && Number.isFinite(Number(limit))
+}
+
+/**
+ * The limit that applies to a member: their own (members.tab_limit, set by
+ * Admin or Nikki) always wins; otherwise the limit that comes with their
+ * loyalty level (member_loyalty.tab_limit, null while that is switched
+ * off or when the till could not read it); otherwise none.
+ */
+export function effectiveTabLimit(memberLimit, loyalty) {
+  if (hasTabLimit(memberLimit)) return Number(memberLimit)
+  return hasTabLimit(loyalty?.tab_limit) ? Number(loyalty.tab_limit) : null
 }
 
 /** What the tab would stand at with `amount` added, in pounds, exact to the penny. */

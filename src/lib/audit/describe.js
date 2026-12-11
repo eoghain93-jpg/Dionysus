@@ -136,12 +136,15 @@ const TABLE_NOUN = {
   monthly_report_recipients: ['monthly report email address', 'monthly report email addresses'],
   suppliers: ['supplier', 'suppliers'],
   tab_payments: ['online tab payment', 'online tab payments'],
+  loyalty_redemptions: ['loyalty reward used', 'loyalty rewards used'],
+  loyalty_settings: ['loyalty scheme setting', 'loyalty scheme settings'],
 }
 
 const TABLE_CATEGORY = {
   products: 'prices', product_price_changes: 'prices', promotions: 'prices',
   promotion_items: 'prices', promotion_categories: 'prices', suppliers: 'prices',
   orders: 'sales', order_items: 'sales', order_corrections: 'sales', staff_drink_credits: 'sales',
+  loyalty_redemptions: 'sales', loyalty_settings: 'prices',
   stock_movements: 'stock',
   members: 'people', guest_signins: 'people',
   tab_adjustments: 'tabs', tab_payments: 'tabs', cashback_transactions: 'tabs', prize_wins: 'tabs', z_reports: 'tabs',
@@ -1209,6 +1212,48 @@ function prizeRow(entry) {
   return null
 }
 
+function loyaltyRedemptionRow(entry, ctx) {
+  const r = asObj(entry.action === 'delete' ? entry.old : entry.new)
+  const who = nameOf(ctx, r.member_id)
+  const what = r.product_name || nameOf(ctx, r.product_id) || 'an item'
+  if (entry.action === 'insert') {
+    return { title: `${who ?? 'A member'} used a loyalty reward: ${what} on the house (worth ${money(r.value)})` }
+  }
+  if (entry.action === 'delete') return { title: `Deleted the record of ${who ? possessive(who) : 'a'} loyalty reward (${what}, ${money(r.value)})` }
+  return null
+}
+
+const LOYALTY_SETTING_LABELS = {
+  stamps_per_card: 'stamps on a card',
+  head_start: 'stamps a new card starts with',
+  reward_max_value: 'the most a reward can be worth',
+  reward_expiry_days: 'days a reward lasts',
+  min_spend: 'the spend a day must pass to earn a stamp',
+  upper_reward_max_value: 'the most a reward can be worth for a Local or Legend',
+  regular_visits: 'visits to become a Regular',
+  local_visits: 'visits to become a Local',
+  legend_visits: 'visits to become a Legend',
+  status_window_days: 'days that count towards status',
+  status_grace_days: 'days a level is kept after the visits drop',
+  tier_tab_limits: 'whether levels set tab limits',
+  member_tab_limit: 'tab limit for a Member',
+  regular_tab_limit: 'tab limit for a Regular',
+  local_tab_limit: 'tab limit for a Local',
+  legend_tab_limit: 'tab limit for a Legend',
+  include_staff: 'whether staff collect stamps',
+  start_date: 'the day visits count from',
+}
+
+function loyaltySettingsRow(entry) {
+  if (entry.action !== 'update') return null
+  const before = asObj(entry.old)
+  const after = asObj(entry.new)
+  const changes = Object.keys(LOYALTY_SETTING_LABELS)
+    .filter(k => String(before[k]) !== String(after[k]))
+    .map(k => `${upperFirst(LOYALTY_SETTING_LABELS[k])}: ${before[k]} to ${after[k]}`)
+  return { title: 'Loyalty scheme settings changed', lines: changes }
+}
+
 function guestRow(entry, ctx) {
   const r = asObj(entry.action === 'delete' ? entry.old : entry.new)
   const host = nameOf(ctx, r.member_id)
@@ -1329,6 +1374,8 @@ const ROW_DESCRIBERS = {
   cashback_transactions: cashbackRow,
   prize_wins: prizeRow,
   guest_signins: guestRow,
+  loyalty_redemptions: loyaltyRedemptionRow,
+  loyalty_settings: loyaltySettingsRow,
   z_reports: dayCloseRow,
   staff_drink_credits: staffDrinkRow,
   pin_attempts: pinAttemptsRow,
@@ -1373,6 +1420,8 @@ function recordPhrase(table, row, ctx) {
       return `a prize payout of ${money(r.amount)}`
     case 'guest_signins':
       return `the guest sign-in for ${r.guest_name ?? 'a guest'}`
+    case 'loyalty_redemptions':
+      return `the record of a loyalty reward (${r.product_name ?? 'an item'}, ${money(r.value)})`
     case 'product_price_changes':
       return `a price change record${nameOf(ctx, r.product_id) ? ` for ${nameOf(ctx, r.product_id)}` : ''}`
     case 'tab_payments':
@@ -1882,7 +1931,7 @@ function reportText(detail) {
 
 function eventCategory(type) {
   const area = String(type ?? '').split('.')[0]
-  if (area === 'cart' || area === 'sale' || area === 'sales') return 'sales'
+  if (area === 'cart' || area === 'sale' || area === 'sales' || area === 'loyalty') return 'sales'
   if (area === 'pricing') return 'prices'
   if (area === 'tab' || area === 'drawer' || area === 'day') return 'tabs'
   if (area === 'device' || area === 'till' || area === 'pin_gate') return 'signin'
@@ -2009,6 +2058,14 @@ function describeEvent(entry, ctx) {
       const who = memberFrom(d, ctx)
       return out(`Put ${who ?? 'a member'} on the order`, d.method ? [`Found by ${prettify(d.method)}`] : [])
     }
+    case 'cart.reward_applied':
+      return out(`Put ${memberFrom(d, ctx) ? possessive(memberFrom(d, ctx)) : 'a member’s'} loyalty reward on the order: ${d.product ?? 'an item'} on the house${has(d, 'value') ? ` (worth ${money(d.value)})` : ''}`,
+        ['It is only used up when the sale is paid'])
+    case 'cart.reward_removed':
+      return out(`Took the loyalty reward back off the order${d.product ? ` (${d.product})` : ''}`, ['The item went back to its normal price'])
+    case 'loyalty.reward_refused':
+      return out(`A loyalty reward could not be used${memberFrom(d, ctx) ? ` for ${memberFrom(d, ctx)}` : ''}${d.product ? `: ${d.product}` : ''}`,
+        [...(d.reason ? [`Reason: ${d.reason}`] : []), 'The item went back to its normal price and the sale was not completed at that point'])
     case 'cart.member_cleared': {
       const who = memberFrom(d, ctx)
       const kept = Number(d.lines_at_member_price)
@@ -2041,6 +2098,7 @@ function describeEvent(entry, ctx) {
       const extra = []
       if (has(d, 'lines')) extra.push(count(d.lines, 'line'))
       if (d.printed === false) extra.push('No receipt was printed')
+      if (isObj(d.loyalty_reward)) extra.push(`Included a loyalty reward: ${d.loyalty_reward.product ?? 'an item'} on the house (worth ${money(d.loyalty_reward.value)})`)
       if (Number(d.tab_settled) > 0) extra.push(`Paid together with a tab payment of ${money(d.tab_settled)} (one more and settle)`)
       if (d.saved === 'failed') {
         const items = asList(d.items).filter(isObj)
