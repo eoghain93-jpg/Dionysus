@@ -93,7 +93,14 @@ insert into members (id, name, membership_number, tab_balance, last_settled_at) 
   ('7ab10000-0000-0000-0000-000000000017', 'Paid Off On The 10th Then New Drinks', 'T-AB-27', 5.40,
    timestamptz '2026-12-10 20:00:00+00'),
   ('7ab10000-0000-0000-0000-000000000018', 'Last Orders On The 9th', 'T-AB-28', 5.40, null),
-  ('7ab10000-0000-0000-0000-000000000019', 'Old Drink Taken Off, New Drink Left', 'T-AB-29', 5.40, null);
+  ('7ab10000-0000-0000-0000-000000000019', 'Old Drink Taken Off, New Drink Left', 'T-AB-29', 5.40, null),
+  -- An old tab can be cleared without last_settled_at ever being stamped:
+  -- only a full settle at the till stamps it. A card payment from the
+  -- member app and an adjustment do not.
+  ('7ab10000-0000-0000-0000-00000000001a', 'Old Tab Paid Off By App, New Drink Since', 'T-AB-30', 5.40, null),
+  ('7ab10000-0000-0000-0000-00000000001b', 'Old Tab Adjusted To Zero, New Drink Since', 'T-AB-31', 5.40, null),
+  ('7ab10000-0000-0000-0000-00000000001c', 'Old Tab Nearly Paid Off By App, New Drink Since', 'T-AB-32', 6.40, null),
+  ('7ab10000-0000-0000-0000-00000000001d', 'Old Tab Paid On The 11th, Payment Undone', 'T-AB-33', 9.00, null);
 
 -- recorded_at is given on every row: it defaults to the database clock,
 -- and a drink counts from whichever is later of rung and recorded.
@@ -117,16 +124,34 @@ insert into orders (member_id, payment_method, total_amount, status, is_tab_sett
   ('7ab10000-0000-0000-0000-000000000018', 'tab', 5.40, 'paid', false, '2026-12-10 05:59:59+00', '2026-12-10 05:59:59+00'),
   -- ...19: a drink on the 8th that was taken off the tab (voided), and one on the 10th
   ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'voided', false, '2026-12-08 21:00:00+00', '2026-12-08 21:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00');
+  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...1a: 18.00 of drinks on the 5th, all of it paid from the member app on the 8th (tab_payments, below), one drink on the 10th
+  ('7ab10000-0000-0000-0000-00000000001a', 'tab', 18.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001a', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...1b: the same, cleared by an adjustment on the 9th (tab_adjustments, below)
+  ('7ab10000-0000-0000-0000-00000000001b', 'tab', 18.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001b', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...1c: the same, but the app payment was 1.00 short: 1.00 of the old drinks is still owed
+  ('7ab10000-0000-0000-0000-00000000001c', 'tab', 18.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001c', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...1d: 9.00 of drinks on the 5th, paid at the till on the 11th and the payment undone (as undo_tab_settlement
+  --        leaves it: the payment voided, last_settled_at put back, and an "Undid" adjustment, below)
+  ('7ab10000-0000-0000-0000-00000000001d', 'tab', 9.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001d', 'cash', 9.00, 'voided', true, '2026-12-11 01:00:00+00', '2026-12-11 01:00:00+00');
 
 insert into tab_payments (member_id, amount, stripe_payment_intent_id, created_at) values
-  ('7ab10000-0000-0000-0000-000000000014', 6.00, 'pi_test_tab_auto_block_part', '2026-12-11 01:00:00+00');
+  ('7ab10000-0000-0000-0000-000000000014', 6.00, 'pi_test_tab_auto_block_part', '2026-12-11 01:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001a', 18.00, 'pi_test_tab_auto_block_full', '2026-12-08 12:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001c', 17.00, 'pi_test_tab_auto_block_short', '2026-12-08 12:00:00+00');
 
 insert into tab_adjustments (member_id, amount, reason, staff_id, created_at) values
   ('7ab10000-0000-0000-0000-000000000015', 4.00, 'test: added on the 10th', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-10 12:00:00+00'),
   ('7ab10000-0000-0000-0000-000000000016', 4.00, 'test: added on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00'),
   -- a reduction is not something owed: it never makes a tab "old"
-  ('7ab10000-0000-0000-0000-000000000015', -1.00, 'test: taken off on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00');
+  ('7ab10000-0000-0000-0000-000000000015', -1.00, 'test: taken off on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001b', -18.00, 'test: written off on the 9th', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-09 12:00:00+00'),
+  -- the row undo_tab_settlement writes: money put BACK on the tab, not new debt
+  ('7ab10000-0000-0000-0000-00000000001d', 9.00, 'Undid cash tab payment of £9.00 taken at 01:00', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-11 01:05:00+00');
 
 update members
    set tab_blocked = true, tab_blocked_at = now() - interval '3 days',
@@ -188,7 +213,7 @@ select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-b
 -- The last day it will still act, tried and taken back.
 savepoint last_day;
 select pg_temp.caller('database');
-select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-31') >= 12, 'the job still acts on 31 December 2026');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-31') >= 14, 'the job still acts on 31 December 2026');
 rollback to savepoint last_day;
 select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
   'setup: that trial run was taken back');
@@ -199,7 +224,7 @@ select pg_temp.ok(not exists (select 1 from members where id::text like '7ab1000
 select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
 select pg_temp.caller('database');
 select run_tab_auto_block_dec_2026(date '2026-12-11') as blocked_count \gset
-select pg_temp.ok(:blocked_count >= 12, 'the job reports how many tabs it blocked');
+select pg_temp.ok(:blocked_count >= 14, 'the job reports how many tabs it blocked');
 select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
   'and having done its work it has unscheduled itself');
 
@@ -235,6 +260,10 @@ select pg_temp.ok((select tab_blocked and tab_block_auto from members where id =
   'an amount added to a tab before the 10th counts as old debt');
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000018'),
   'the last drink of the 9th''s trading day (05:59:59 on the 10th) is old debt');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001c'),
+  'an old tab the member app paid all but 1.00 of still has old debt on it, whatever was bought since');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001d'),
+  'an old tab whose payment on the 11th was undone is old debt again: the amount put back is not a new drink');
 -- ...a tab run up only since the 10th is not.
 select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_blocked_at is null
                      from members where id = '7ab10000-0000-0000-0000-000000000011'),
@@ -245,16 +274,23 @@ select pg_temp.ok((select not tab_blocked and not tab_block_auto from members wh
   'nor one paid off in full on the 10th and run up again since');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000019'),
   'nor one whose only older drink was taken off the tab');
+-- However the old tab was cleared: only a full settle at the till stamps
+-- last_settled_at, so the rule cannot lean on it.
+select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001a'),
+  'nor one whose old drinks were paid off in full from the member app, with one drink since the 10th');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001b'),
+  'nor one whose old drinks were cleared by an adjustment, with one drink since the 10th');
 
 -- A second run finds nothing to do.
 select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-12') = 0, 'the job fired again the next morning blocks nobody');
 select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-10 06:00:00+00') = 0, 'running the block again changes nothing');
 
 -- Run by hand with no cutoff it is the plain rule: everything owing.
-select pg_temp.ok(auto_block_outstanding_tabs() >= 4, 'run by hand with no cutoff, it blocks every tab still owing');
+select pg_temp.ok(auto_block_outstanding_tabs() >= 6, 'run by hand with no cutoff, it blocks every tab still owing');
 select pg_temp.ok((select bool_and(tab_blocked and tab_block_auto and tab_blocked_by is null) from members
                     where id in ('7ab10000-0000-0000-0000-000000000011', '7ab10000-0000-0000-0000-000000000015',
-                                 '7ab10000-0000-0000-0000-000000000017', '7ab10000-0000-0000-0000-000000000019')),
+                                 '7ab10000-0000-0000-0000-000000000017', '7ab10000-0000-0000-0000-000000000019',
+                                 '7ab10000-0000-0000-0000-00000000001a', '7ab10000-0000-0000-0000-00000000001b')),
   'including the tabs opened since the 10th');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto
                      from members where id = '7ab10000-0000-0000-0000-000000000002'),
