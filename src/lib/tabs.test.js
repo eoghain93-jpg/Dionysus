@@ -5,14 +5,27 @@ vi.mock('./supabase', async () => {
   const { createSupabaseMock } = await import('../test/supabaseQueryMock')
   return { supabase: createSupabaseMock() }
 })
+vi.mock('./db', () => ({
+  db: {
+    pendingOrders: { toArray: vi.fn() },
+    members: { get: vi.fn(), put: vi.fn() },
+  },
+}))
 import { supabase } from './supabase'
+import { db } from './db'
 import {
   canUnblockTabs,
   fetchOpenTabs, fetchTabOrders, adjustTabBalance, removeOrderFromTab, applyTabDelta,
-  tabStanding, fetchTabAges, setTabBlocked, isTabBlocked, TAB_OVERDUE_DAYS, tabBlockAfterPayment,
+  tabStanding, fetchTabAges, setTabBlocked, TAB_OVERDUE_DAYS, tabBlockAfterPayment,
+  fetchTabStanding, queuedTabTotal, bumpCachedTabBalance, setTabLimit,
 } from './tabs'
 
-beforeEach(() => supabase.__reset())
+beforeEach(() => {
+  supabase.__reset()
+  db.pendingOrders.toArray.mockReset().mockResolvedValue([])
+  db.members.get.mockReset().mockResolvedValue(undefined)
+  db.members.put.mockReset().mockResolvedValue(undefined)
+})
 
 describe('fetchOpenTabs', () => {
   it('asks for tabs with money owing OR blocked, ordered by balance desc', async () => {
@@ -402,18 +415,6 @@ describe('setTabBlocked', () => {
   })
 })
 
-describe('isTabBlocked', () => {
-  it('returns the live flag', async () => {
-    supabase.__configure({ members: { data: { tab_blocked: true } } })
-    expect(await isTabBlocked('m1')).toBe(true)
-  })
-
-  it('does not block the sale when the lookup fails', async () => {
-    supabase.__configure({ members: { data: null, error: { message: 'offline' } } })
-    expect(await isTabBlocked('m1')).toBe(false)
-  })
-})
-
 describe('tabBlockAfterPayment', () => {
   const blocked = { id: 'm1', name: 'Alice', tab_blocked: true }
 
@@ -421,7 +422,7 @@ describe('tabBlockAfterPayment', () => {
     supabase.__configure({ members: { data: { tab_blocked: false } } })
     expect(await tabBlockAfterPayment(blocked, 0)).toBe('lifted')
     const chain = supabase.__chain('members')
-    // NOT the bare 'tab_blocked' isTabBlocked asks for: the service worker
+    // NOT a column list fetchTabStanding asks for before a tab sale: the service worker
     // caches Supabase GETs by URL, and a stale answer to that request must
     // never be served for this one.
     expect(chain.select).toHaveBeenCalledWith('tab_blocked, tab_balance')
@@ -476,5 +477,109 @@ describe('canUnblockTabs', () => {
     expect(await canUnblockTabs(null)).toBe(false)
     supabase.__configure({ members: { data: null, error: { message: 'x' } } })
     expect(await canUnblockTabs('s1')).toBe(false)
+  })
+})
+
+describe('fetchTabStanding', () => {
+  it('reads the block, the balance and the limit in one go, as numbers', async () => {
+    supabase.__configure({ members: { data: { tab_blocked: false, tab_balance: '12.50', tab_limit: '50.00' } } })
+    expect(await fetchTabStanding('m1')).toEqual({ tab_blocked: false, tab_balance: 12.5, tab_limit: 50 })
+    const chain = supabase.__chain('members')
+    expect(chain.select).toHaveBeenCalledWith('tab_blocked, tab_balance, tab_limit')
+    expect(chain.eq).toHaveBeenCalledWith('id', 'm1')
+    expect(supabase.from).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers null for the limit when the member has none', async () => {
+    supabase.__configure({ members: { data: { tab_blocked: true, tab_balance: 0, tab_limit: null } } })
+    expect(await fetchTabStanding('m1')).toEqual({ tab_blocked: true, tab_balance: 0, tab_limit: null })
+  })
+
+  it('keeps a limit of zero as a limit', async () => {
+    supabase.__configure({ members: { data: { tab_blocked: false, tab_balance: 0, tab_limit: 0 } } })
+    expect(await fetchTabStanding('m1')).toEqual({ tab_blocked: false, tab_balance: 0, tab_limit: 0 })
+  })
+
+  it('falls back to the block alone on a database that has no tab_limit column yet', async () => {
+    supabase.__configure({
+      members: [
+        { data: null, error: { code: '42703', message: 'column members.tab_limit does not exist' } },
+        { data: { tab_blocked: true, tab_balance: 3 } },
+      ],
+    })
+    expect(await fetchTabStanding('m1')).toEqual({ tab_blocked: true, tab_balance: 3, tab_limit: null })
+    // Not 'tab_blocked, tab_balance': that exact request is tabBlockAfterPayment's.
+    expect(supabase.__chain('members', 1).select).toHaveBeenCalledWith('tab_balance, tab_blocked')
+  })
+
+  it('answers null when the read fails, so the caller can use the row it already has', async () => {
+    supabase.__configure({ members: { data: null, error: { message: 'offline' } } })
+    expect(await fetchTabStanding('m1')).toBeNull()
+  })
+
+  it('never throws', async () => {
+    supabase.from.mockImplementationOnce(() => { throw new Error('boom') })
+    expect(await fetchTabStanding('m1')).toBeNull()
+  })
+})
+
+describe('queuedTabTotal', () => {
+  it('adds up this till\'s unsent TAB sales for that member only, in pence', async () => {
+    db.pendingOrders.toArray.mockResolvedValue([
+      { localId: 1, order: { member_id: 'm1', payment_method: 'tab', total_amount: 0.1 }, items: [] },
+      { localId: 2, order: { member_id: 'm1', payment_method: 'tab', total_amount: 0.2 }, items: [] },
+      { localId: 3, order: { member_id: 'm1', payment_method: 'card', total_amount: 9 }, items: [] },
+      { localId: 4, order: { member_id: 'm2', payment_method: 'tab', total_amount: 7 }, items: [] },
+      { localId: 5, order: { member_id: null, payment_method: 'cash', total_amount: 3 }, items: [] },
+    ])
+    expect(await queuedTabTotal('m1')).toBe(0.3)
+  })
+
+  it('is zero when nothing is queued', async () => {
+    expect(await queuedTabTotal('m1')).toBe(0)
+  })
+
+  it('is zero, and does not throw, when the queue cannot be read', async () => {
+    db.pendingOrders.toArray.mockRejectedValue(new Error('no IndexedDB'))
+    expect(await queuedTabTotal('m1')).toBe(0)
+  })
+})
+
+describe('bumpCachedTabBalance', () => {
+  it('adds the sale to the cached balance, leaving the rest of the row alone', async () => {
+    db.members.get.mockResolvedValue({ id: 'm1', name: 'Alice', tab_balance: 10.1, tab_limit: 30 })
+    await bumpCachedTabBalance('m1', 0.2)
+    expect(db.members.get).toHaveBeenCalledWith('m1')
+    expect(db.members.put).toHaveBeenCalledWith({ id: 'm1', name: 'Alice', tab_balance: 10.3, tab_limit: 30 })
+  })
+
+  it('does nothing for a member this till has not cached', async () => {
+    await bumpCachedTabBalance('m1', 5)
+    expect(db.members.put).not.toHaveBeenCalled()
+  })
+
+  it('never throws', async () => {
+    db.members.get.mockRejectedValue(new Error('no IndexedDB'))
+    await expect(bumpCachedTabBalance('m1', 5)).resolves.toBeUndefined()
+  })
+})
+
+describe('setTabLimit', () => {
+  it('sets a limit through the set_tab_limit RPC, which checks who may', async () => {
+    supabase.rpc.mockResolvedValue({ data: null, error: null })
+    await setTabLimit('m1', 50)
+    expect(supabase.rpc).toHaveBeenCalledWith('set_tab_limit', { p_member_id: 'm1', p_limit: 50 })
+    expect(supabase.__chain('members')).toBeUndefined()
+  })
+
+  it('removes a limit by sending null', async () => {
+    supabase.rpc.mockResolvedValue({ data: null, error: null })
+    await setTabLimit('m1', null)
+    expect(supabase.rpc).toHaveBeenCalledWith('set_tab_limit', { p_member_id: 'm1', p_limit: null })
+  })
+
+  it('passes on a refusal', async () => {
+    supabase.rpc.mockResolvedValue({ data: null, error: { code: '42501', message: 'Only Admin or Nikki can set a tab limit' } })
+    await expect(setTabLimit('m1', 50)).rejects.toThrow('Only Admin or Nikki')
   })
 })

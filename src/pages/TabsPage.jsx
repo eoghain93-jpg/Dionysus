@@ -13,6 +13,7 @@ import { useToastStore } from '../hooks/useToast'
 import { useCanUnblockTabs } from '../hooks/useCanUnblockTabs'
 import BlurredAmount from '../components/ui/BlurredAmount'
 import { autoBlockLabel } from '../lib/tabBlock'
+import { hasTabLimit, isOverTabLimit } from '../lib/tabLimit'
 
 const owes = m => Number(m.tab_balance) > 0
 
@@ -157,7 +158,9 @@ export default function TabsPage() {
     } catch (err) {
       console.error('Failed to update tab block:', err)
       useToastStore.getState().addToast(
-        err?.code === '42501' ? 'Only Admin or Nikki can unblock a tab' : 'Could not update the tab block — try again',
+        err?.code === '42501'
+          ? 'Only Admin or Nikki can unblock a tab — if that is you, sign out and sign in again with your PIN'
+          : 'Could not update the tab block — try again',
         'error'
       )
     } finally {
@@ -312,7 +315,7 @@ export default function TabsPage() {
                       <div className="flex-1 min-w-0">
                         <p className="text-white text-lg leading-snug font-bold truncate">{member.name}</p>
                         <p className="text-slate-400 text-[15px]">{member.membership_number}</p>
-                        {(member.overdue || member.tab_blocked) && (
+                        {(member.overdue || member.tab_blocked || hasTabLimit(member.tab_limit)) && (
                           <div className="flex flex-wrap gap-1.5 mt-1.5">
                             {member.overdue && (
                               <span className="ui-tag ui-tag-warn">
@@ -324,6 +327,17 @@ export default function TabsPage() {
                               <span className="ui-tag ui-tag-bad">
                                 <Lock size={14} aria-hidden="true" />
                                 {autoBlockLabel(member) ?? (owes(member) ? 'Tab blocked' : 'Blocked — paid in full')}
+                              </span>
+                            )}
+                            {hasTabLimit(member.tab_limit) && (
+                              <span className="ui-tag ui-tag-neutral">
+                                {`Limit £${Number(member.tab_limit).toFixed(2)}`}
+                              </span>
+                            )}
+                            {isOverTabLimit(member.tab_balance, member.tab_limit) && (
+                              <span className="ui-tag ui-tag-bad">
+                                <AlertTriangle size={14} aria-hidden="true" />
+                                Over limit
                               </span>
                             )}
                           </div>

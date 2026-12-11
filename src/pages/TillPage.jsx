@@ -5,8 +5,9 @@ import { fetchActivePromotions } from '../lib/promotions'
 import { isBundleEnabled } from '../lib/promos'
 import { newOrderId, saveOrder } from '../lib/orders'
 import { getTillId } from '../lib/till'
-import { fetchTabAges, isTabBlocked, tabBlockAfterPayment } from '../lib/tabs'
+import { fetchTabAges, fetchTabStanding, queuedTabTotal, bumpCachedTabBalance, tabBlockAfterPayment } from '../lib/tabs'
 import { TAB_BLOCK_NOTICES } from '../lib/tabBlock'
+import { hasTabLimit, tabAfterSale, wouldExceedTabLimit, overLimitMessage } from '../lib/tabLimit'
 import { fetchPopularProductIds, fetchMemberUsual, planUsual } from '../lib/favourites'
 import { SHOT_BUNDLE_QTY, SHOT_BUNDLE_TOTAL, isShotBundleEligible } from '../lib/shotBundle'
 import { findMemberByNumber, settleTab } from '../lib/members'
@@ -155,15 +156,26 @@ export default function TillPage() {
   // check in handleCheckout, as before.
   useEffect(() => {
     const member = useTillStore.getState().activeMember
-    if (!member?.tab_blocked || !member.membership_number || !isOnline) return
+    const wasBlocked = !!member?.tab_blocked
+    // Also re-read a member who has a tab limit: the order panel greys Tab
+    // out from this snapshot, and the balance or the limit may have changed
+    // elsewhere (paid down on the Tabs page, limit raised on Members).
+    if (!member || !(wasBlocked || hasTabLimit(member.tab_limit)) || !member.membership_number || !isOnline) return
     let cancelled = false
     findMemberByNumber(member.membership_number)
       .then(fresh => {
-        if (cancelled || !fresh || fresh.tab_blocked) return
+        if (cancelled || !fresh) return
         // Ignore a late answer for a member who has since been cleared.
         if (useTillStore.getState().activeMember?.id !== fresh.id) return
-        useTillStore.setState({ activeMember: fresh })
-        useToastStore.getState().addToast(`${fresh.name}'s tab is no longer blocked`, 'success')
+        if (wasBlocked) {
+          if (fresh.tab_blocked) return
+          useTillStore.setState({ activeMember: fresh })
+          useToastStore.getState().addToast(`${fresh.name}'s tab is no longer blocked`, 'success')
+          return
+        }
+        // Limited, not blocked: take the fresh balance and limit quietly. A
+        // block set elsewhere is still left to handleCheckout's live check.
+        if (!fresh.tab_blocked) useTillStore.setState({ activeMember: fresh })
       })
       .catch(err => console.error('Failed to refresh member:', err))
     return () => { cancelled = true }
@@ -194,11 +206,25 @@ export default function TillPage() {
     const currentItems = useTillStore.getState().orderItems
     const currentMember = useTillStore.getState().activeMember
 
-    // Blocked tabs take cash or card only. The member on the order may have
-    // been looked up before another till blocked them, so re-check live.
+    // What the tab stood at before this sale, as best this till knows.
+    let tabBefore = Number(currentMember?.tab_balance) || 0
+
+    // TAB SALES ONLY. A blocked tab, or one this round would take over its
+    // limit, takes cash or card instead. Paying a tab off never comes
+    // through here as 'tab': "one more and settle" (handleSettleAndPay)
+    // calls this with cash or card, and Settle / Undo do not call it at
+    // all, so none of them can be blocked or limited.
     if (paymentMethod === 'tab' && currentMember) {
-      const blocked = currentMember.tab_blocked || (isOnline && await isTabBlocked(currentMember.id))
-      if (blocked) {
+      // One fresh read right before the sale: the member may have been put
+      // on the order before another till blocked them, took a payment or
+      // rang another round. Offline there is nobody to ask, and a failed
+      // read answers null; either way the row this till already has is
+      // used instead, so a network blip neither stops the sale nor skips
+      // the check.
+      const fresh = !currentMember.tab_blocked && isOnline ? await fetchTabStanding(currentMember.id) : null
+      const tab = fresh ?? currentMember
+
+      if (currentMember.tab_blocked || tab.tab_blocked) {
         useTillStore.setState({ activeMember: { ...currentMember, tab_blocked: true } })
         useToastStore.getState().addToast(`${currentMember.name}'s tab is blocked — take cash or card`, 'error')
         // Nothing is written to the database for a refused sale, so this is
@@ -208,6 +234,27 @@ export default function TillPage() {
         }, { severity: 1 })
         return
       }
+
+      if (hasTabLimit(tab.tab_limit)) {
+        // Rounds this till has rung and not yet sent are in no balance the
+        // server has given us, so they are added on. Landing exactly on
+        // the limit is allowed.
+        const owed = tabAfterSale(tab.tab_balance, await queuedTabTotal(currentMember.id))
+        if (wouldExceedTabLimit(owed, total, tab.tab_limit)) {
+          const wouldBe = tabAfterSale(owed, total)
+          useTillStore.setState({
+            activeMember: { ...currentMember, tab_balance: tab.tab_balance, tab_limit: tab.tab_limit },
+          })
+          useToastStore.getState().addToast(overLimitMessage(currentMember.name, wouldBe, tab.tab_limit), 'error')
+          // As for a blocked tab: the only record that this was tried.
+          logEvent('tab.sale_refused_over_limit', {
+            member_id: currentMember.id, member_name: currentMember.name, total: Number(total.toFixed(2)),
+            balance: owed, limit: Number(tab.tab_limit), would_be: wouldBe,
+          }, { severity: 1 })
+          return
+        }
+      }
+      tabBefore = Number(tab.tab_balance) || 0
     }
 
     const order = {
@@ -244,6 +291,14 @@ export default function TillPage() {
       useToastStore.getState().addToast('Order save failed — check sync', 'error')
     }
 
+    // A tab sale the server has stored is added to this till's cached copy
+    // of the member, so the next round is checked against a balance that
+    // includes this one even if the till goes offline in between. A sale
+    // that went to the offline queue is NOT added here: the limit check
+    // counts the queue itself (queuedTabTotal), and both would count it twice.
+    const tabSaleStored = paymentMethod === 'tab' && !!currentMember && saved === 'online'
+    if (tabSaleStored) await bumpCachedTabBalance(currentMember.id, total)
+
     // printed: a receipt actually went to the printer (with no printer IP
     // the job is silently skipped, and so is the drawer kick).
     let printed = false
@@ -256,8 +311,13 @@ export default function TillPage() {
       logEvent('receipt.print_failed', { what: 'receipt', message: String(err?.message ?? err).slice(0, 300), order_id: order.id }, { severity: 1 })
     }
 
-    // Kept for the "Sale complete" note and the "Same again" button.
-    useTillStore.getState().setLastSale({ items: currentItems, member: currentMember, total, paymentMethod, tabSettled })
+    // Kept for the "Sale complete" note and the "Same again" button. After
+    // a stored tab sale the member is remembered with the round on their
+    // balance, so "Same again" is checked against the right figure.
+    const memberAfter = tabSaleStored
+      ? { ...currentMember, tab_balance: tabAfterSale(tabBefore, total) }
+      : currentMember
+    useTillStore.getState().setLastSale({ items: currentItems, member: memberAfter, total, paymentMethod, tabSettled })
     setUndo(null)
     clearOrder()
 

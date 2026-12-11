@@ -518,7 +518,7 @@ describe('TabsPage overdue tabs and blocking', () => {
     fireEvent.click(screen.getByText('Bob'))
     fireEvent.click(await screen.findByRole('button', { name: 'Unblock tab for Bob' }))
     await waitFor(() => {
-      expect(useToastStore.getState().toasts.some(t => t.message === 'Only Admin or Nikki can unblock a tab')).toBe(true)
+      expect(useToastStore.getState().toasts.some(t => t.message === 'Only Admin or Nikki can unblock a tab — if that is you, sign out and sign in again with your PIN')).toBe(true)
     })
   })
 })
@@ -628,5 +628,27 @@ describe('TabsPage automatic blocks and paid-off blocked tabs', () => {
     await waitFor(() => expect(printTabsList).toHaveBeenCalledTimes(1))
     expect(printTabsList.mock.calls[0][0].map(m => m.id)).toEqual(['m1', 'm2'])
     expect(eventsOfType('tab.summary_printed')[0][1]).toMatchObject({ tabs: 2, total: 23.5 })
+  })
+})
+
+describe('TabsPage — tab limits', () => {
+  it('shows each limit, and flags only the tab that is over its limit', async () => {
+    fetchOpenTabs.mockResolvedValue([
+      { id: 'm1', name: 'Alice', tab_balance: 25, membership_number: 'M0001', tab_limit: 20 },
+      { id: 'm2', name: 'Bob', tab_balance: 20, membership_number: 'M0002', tab_limit: 20 },
+      { id: 'm3', name: 'Cara', tab_balance: 5, membership_number: 'M0003', tab_limit: null },
+    ])
+    render(<TabsPage />)
+    await waitFor(() => screen.getByText('Alice'))
+    expect(screen.getAllByText('Limit £20.00')).toHaveLength(2)
+    // Bob is exactly on his limit: not over it.
+    expect(screen.getAllByText('Over limit')).toHaveLength(1)
+  })
+
+  it('shows no limit tags when nobody has a limit', async () => {
+    render(<TabsPage />)
+    await waitFor(() => screen.getByText('Alice'))
+    expect(screen.queryByText(/^Limit £/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Over limit')).not.toBeInTheDocument()
   })
 })

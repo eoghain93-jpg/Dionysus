@@ -1,7 +1,11 @@
 import { useState, useRef, useId } from 'react'
 import { X } from '../../lib/icons'
 import { adjustTabBalance } from '../../lib/tabs'
+import { hasTabLimit, tabAfterSale, wouldExceedTabLimit } from '../../lib/tabLimit'
+import { logEvent } from '../../lib/audit/log'
 import { useSessionStore } from '../../stores/sessionStore'
+
+const FLAGGED = 'You can still add it to correct a mistake — it will be flagged in the log for Admin and Nikki.'
 
 export default function AdjustTabModal({ member, onClose, onAdjusted }) {
   const titleId = useId()
@@ -21,6 +25,18 @@ export default function AdjustTabModal({ member, onClose, onAdjusted }) {
     if (e.target === overlayRef.current && !saving) onClose()
   }
 
+  // Adding to a tab by hand is never stopped by a block or a limit: it is
+  // how a mistake gets corrected. Staff are warned first, and it is
+  // reported to the log at severity 2 so it reaches Admin and Nikki.
+  const adding = direction === 'add'
+  const blocked = !!member.tab_blocked
+  const typed = Math.max(0, parseFloat(amount) || 0)
+  const overLimit = adding && wouldExceedTabLimit(member.tab_balance, typed, member.tab_limit)
+  const warning = !adding ? null
+    : blocked ? `${member.name}'s tab is blocked. ${FLAGGED}`
+    : overLimit ? `This takes ${member.name}'s tab over its £${Number(member.tab_limit).toFixed(2)} limit. ${FLAGGED}`
+    : null
+
   async function handleSubmit(e) {
     e.preventDefault()
     const val = parseFloat(amount)
@@ -31,6 +47,15 @@ export default function AdjustTabModal({ member, onClose, onAdjusted }) {
     setError(null)
     try {
       await adjustTabBalance(member.id, signed, reason.trim(), activeStaff?.id)
+      if (adding && (blocked || overLimit)) {
+        logEvent('tab.added_despite_restriction', {
+          member_id: member.id, member_name: member.name, amount: val,
+          balance_after: tabAfterSale(member.tab_balance, val),
+          blocked, over_limit: overLimit,
+          ...(hasTabLimit(member.tab_limit) ? { limit: Number(member.tab_limit) } : {}),
+          reason: reason.trim(),
+        }, { severity: 2 })
+      }
       onAdjusted(signed)
     } catch (err) {
       setError(err.message ?? 'Failed to adjust balance')
@@ -121,6 +146,7 @@ export default function AdjustTabModal({ member, onClose, onAdjusted }) {
             />
           </div>
 
+          {warning && <p role="status" className="ui-banner ui-banner-warn">{warning}</p>}
           {error && <p role="alert" className="ui-banner ui-banner-bad">{error}</p>}
 
           <div className="ui-modal-actions">

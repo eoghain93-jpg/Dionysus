@@ -6,7 +6,8 @@ import { useSessionStore } from '../stores/sessionStore'
 import { useToastStore } from '../hooks/useToast'
 import { saveOrder } from '../lib/orders'
 import { findMemberByNumber, settleTab } from '../lib/members'
-import { tabBlockAfterPayment } from '../lib/tabs'
+import { tabBlockAfterPayment, fetchTabStanding, queuedTabTotal, bumpCachedTabBalance } from '../lib/tabs'
+import { useSyncStore } from '../stores/syncStore'
 import { printReceipt, getPrinterIp } from '../lib/starPrinter'
 import { logEvent } from '../lib/audit/log'
 
@@ -20,7 +21,9 @@ vi.mock('../lib/orders', () => ({
 vi.mock('../lib/till', () => ({ getTillId: vi.fn(() => 'till-1') }))
 vi.mock('../lib/tabs', () => ({
   fetchTabAges: vi.fn().mockResolvedValue({}),
-  isTabBlocked: vi.fn().mockResolvedValue(false),
+  fetchTabStanding: vi.fn().mockResolvedValue(null),
+  queuedTabTotal: vi.fn().mockResolvedValue(0),
+  bumpCachedTabBalance: vi.fn().mockResolvedValue(undefined),
   tabBlockAfterPayment: vi.fn().mockResolvedValue(null),
 }))
 vi.mock('../lib/starPrinter', () => ({
@@ -103,6 +106,11 @@ beforeEach(() => {
   printReceipt.mockResolvedValue(undefined)
   getPrinterIp.mockReturnValue('192.168.1.100')
   tabBlockAfterPayment.mockResolvedValue(null)
+  // null = "the fresh read failed": the till falls back to the member row it has.
+  fetchTabStanding.mockResolvedValue(null)
+  queuedTabTotal.mockResolvedValue(0)
+  bumpCachedTabBalance.mockResolvedValue(undefined)
+  useSyncStore.setState({ isOnline: true })
   useToastStore.setState({ toasts: [] })
   consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
 })
@@ -232,6 +240,194 @@ describe('TillPage — blocked tab', () => {
     logEvent.mockClear()
     await pay('Card')
     expect(eventsOfType('tab.sale_refused_blocked')).toEqual([])
+  })
+
+  it('refuses when a fresh read finds the tab was blocked after the member was put on the sale', async () => {
+    fetchTabStanding.mockResolvedValue({ tab_blocked: true, tab_balance: 20, tab_limit: null })
+    renderTill({ activeMember: { id: 'm1', name: 'Alice', tab_balance: 20, tab_blocked: false } })
+    logEvent.mockClear()
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Pay Tab' })[0]) })
+    expect(fetchTabStanding).toHaveBeenCalledWith('m1')
+    expect(saveOrder).not.toHaveBeenCalled()
+    expect(useTillStore.getState().activeMember).toMatchObject({ tab_blocked: true })
+    expect(eventsOfType('tab.sale_refused_blocked')).toEqual([
+      ['tab.sale_refused_blocked', { member_id: 'm1', member_name: 'Alice', total: 19.8 }, { severity: 1 }],
+    ])
+  })
+
+  it('does not ask the server when the member on the sale is already known to be blocked', async () => {
+    renderTill({ activeMember: blockedMember })
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Pay Tab' })[0]) })
+    expect(fetchTabStanding).not.toHaveBeenCalled()
+  })
+})
+
+describe('TillPage — tab limit', () => {
+  const alice = { id: 'm1', name: 'Alice', membership_number: 'M0001', tab_balance: 5, tab_limit: 30 }
+  const payTab = () =>
+    act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Pay Tab' })[0]) })
+  const hasToast = message =>
+    useToastStore.getState().toasts.some(t => t.message === message && t.type === 'error')
+
+  it('refuses a tab sale that would go over the limit: nothing saved, a toast, and the attempt logged', async () => {
+    fetchTabStanding.mockResolvedValue({ tab_blocked: false, tab_balance: 15, tab_limit: 30 })
+    renderTill({ activeMember: alice })
+    logEvent.mockClear()
+    await payTab()
+    expect(saveOrder).not.toHaveBeenCalled()
+    expect(printReceipt).not.toHaveBeenCalled()
+    expect(useTillStore.getState().orderItems).toHaveLength(2)
+    expect(hasToast("This would take Alice's tab to £34.80 — over their £30.00 limit. Take cash or card")).toBe(true)
+    expect(logEvent.mock.calls).toEqual([
+      ['tab.sale_refused_over_limit', {
+        member_id: 'm1', member_name: 'Alice', total: 19.8, balance: 15, limit: 30, would_be: 34.8,
+      }, { severity: 1 }],
+    ])
+    // The member on the order now shows what the server said.
+    expect(useTillStore.getState().activeMember).toMatchObject({ id: 'm1', tab_balance: 15, tab_limit: 30 })
+  })
+
+  it('allows a sale that lands exactly on the limit', async () => {
+    fetchTabStanding.mockResolvedValue({ tab_blocked: false, tab_balance: 10.2, tab_limit: 30 })
+    renderTill({ activeMember: alice })
+    await payTab()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(saveOrder.mock.calls[0][0]).toMatchObject({ member_id: 'm1', payment_method: 'tab', total_amount: 19.8 })
+    expect(eventsOfType('tab.sale_refused_over_limit')).toEqual([])
+  })
+
+  it('a limit below what is already owed stops any further tab sale', async () => {
+    fetchTabStanding.mockResolvedValue({ tab_blocked: false, tab_balance: 40, tab_limit: 30 })
+    renderTill({ activeMember: alice })
+    await payTab()
+    expect(saveOrder).not.toHaveBeenCalled()
+    expect(hasToast("This would take Alice's tab to £59.80 — over their £30.00 limit. Take cash or card")).toBe(true)
+  })
+
+  it('falls back to the member row it has when the fresh read fails, rather than skipping the check', async () => {
+    fetchTabStanding.mockResolvedValue(null)
+    renderTill({ activeMember: { ...alice, tab_balance: 15 } })
+    logEvent.mockClear()
+    await payTab()
+    expect(fetchTabStanding).toHaveBeenCalledWith('m1')
+    expect(saveOrder).not.toHaveBeenCalled()
+    expect(eventsOfType('tab.sale_refused_over_limit')[0][1]).toMatchObject({ balance: 15, limit: 30, would_be: 34.8 })
+  })
+
+  it('a failed read does not stop a sale that the cached row allows', async () => {
+    fetchTabStanding.mockResolvedValue(null)
+    renderTill({ activeMember: alice })
+    await payTab()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(saveOrder).toHaveBeenCalledOnce()
+  })
+
+  it('on a database with no tab_limit column yet, only the block is checked', async () => {
+    // What fetchTabStanding answers there: no limit, whatever the cached row says.
+    fetchTabStanding.mockResolvedValue({ tab_blocked: false, tab_balance: 500, tab_limit: null })
+    renderTill({ activeMember: alice })
+    await payTab()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(saveOrder).toHaveBeenCalledOnce()
+    expect(queuedTabTotal).not.toHaveBeenCalled()
+  })
+
+  it('counts tab sales this till has rung for the member and not yet sent', async () => {
+    fetchTabStanding.mockResolvedValue({ tab_blocked: false, tab_balance: 5, tab_limit: 30 })
+    queuedTabTotal.mockResolvedValue(10)
+    renderTill({ activeMember: alice })
+    logEvent.mockClear()
+    await payTab()
+    expect(queuedTabTotal).toHaveBeenCalledWith('m1')
+    expect(saveOrder).not.toHaveBeenCalled()
+    expect(eventsOfType('tab.sale_refused_over_limit')[0][1]).toMatchObject({ balance: 15, would_be: 34.8 })
+  })
+
+  it('two rounds rung offline add up: the second is refused', async () => {
+    // A stand-in for the offline queue: saveOrder queues, queuedTabTotal reads it.
+    const queue = []
+    saveOrder.mockImplementation(async order => { queue.push(order); return 'offline' })
+    queuedTabTotal.mockImplementation(async id => queue
+      .filter(o => o.member_id === id && o.payment_method === 'tab')
+      .reduce((sum, o) => sum + o.total_amount, 0))
+    useSyncStore.setState({ isOnline: false })
+    const offlineAlice = { ...alice, tab_balance: 0 }
+
+    renderTill({ activeMember: offlineAlice })
+    await payTab()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(queue).toHaveLength(1)
+    expect(fetchTabStanding).not.toHaveBeenCalled()
+    // A queued sale is counted from the queue, so the cache is not bumped as well.
+    expect(bumpCachedTabBalance).not.toHaveBeenCalled()
+
+    // Same member, same round again, still offline, from the same cached row.
+    act(() => { useTillStore.setState({ orderItems: [guinness, lager], activeMember: offlineAlice }) })
+    await payTab()
+    expect(queue).toHaveLength(1)
+    expect(useTillStore.getState().orderItems).toHaveLength(2)
+    expect(hasToast("This would take Alice's tab to £39.60 — over their £30.00 limit. Take cash or card")).toBe(true)
+  })
+
+  it('adds a stored tab sale to the cached balance and to the sale just completed', async () => {
+    fetchTabStanding.mockResolvedValue({ tab_blocked: false, tab_balance: 10.2, tab_limit: 30 })
+    renderTill({ activeMember: alice })
+    await payTab()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(bumpCachedTabBalance).toHaveBeenCalledWith('m1', 19.8)
+    expect(useTillStore.getState().lastSale.member).toMatchObject({ id: 'm1', tab_balance: 30, tab_limit: 30 })
+  })
+
+  it('does not touch the cached balance for a card sale', async () => {
+    renderTill({ activeMember: alice })
+    await pay('Card')
+    expect(bumpCachedTabBalance).not.toHaveBeenCalled()
+    expect(useTillStore.getState().lastSale.member).toEqual(alice)
+  })
+
+  it('never limits cash or card, however far over the limit the tab is', async () => {
+    renderTill({ activeMember: { ...alice, tab_balance: 400 } })
+    logEvent.mockClear()
+    await pay('Card')
+    expect(saveOrder).toHaveBeenCalledOnce()
+    expect(fetchTabStanding).not.toHaveBeenCalled()
+    expect(eventsOfType('tab.sale_refused_over_limit')).toEqual([])
+  })
+
+  it('never limits one more and settle: paying a tab is not a tab sale', async () => {
+    settleTab.mockResolvedValue(380)
+    renderTill({ activeMember: { ...alice, tab_balance: 400 } })
+    logEvent.mockClear()
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Settle And Pay' })[0]) })
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(settleTab).toHaveBeenCalledWith('m1', 20, 'card', 'staff-1')
+    expect(saveOrder.mock.calls[0][0]).toMatchObject({ payment_method: 'card' })
+    expect(fetchTabStanding).not.toHaveBeenCalled()
+    expect(eventsOfType('tab.sale_refused_over_limit')).toEqual([])
+  })
+
+  it('re-reads a member who has a limit, so a tab paid down or a limit raised elsewhere does not leave Tab greyed out', async () => {
+    findMemberByNumber.mockResolvedValueOnce({ ...alice, tab_balance: 2, tab_limit: 50 })
+    renderTill({ activeMember: { ...alice, tab_balance: 28 } })
+    await waitFor(() => expect(useTillStore.getState().activeMember).toMatchObject({ tab_balance: 2, tab_limit: 50 }))
+    expect(findMemberByNumber).toHaveBeenCalledWith('M0001')
+    // Quietly: nothing was blocked, so there is nothing to announce.
+    expect(useToastStore.getState().toasts.some(t => t.message === "Alice's tab is no longer blocked")).toBe(false)
+  })
+
+  it('does not take a re-read that says the member is now blocked: the live check at Tab decides that', async () => {
+    const onSale = { ...alice, tab_balance: 28 }
+    findMemberByNumber.mockResolvedValueOnce({ ...alice, tab_balance: 28, tab_blocked: true })
+    renderTill({ activeMember: onSale })
+    await waitFor(() => expect(findMemberByNumber).toHaveBeenCalledWith('M0001'))
+    await act(async () => {})
+    expect(useTillStore.getState().activeMember).toBe(onSale)
+  })
+
+  it('does not re-read a member who has no limit and is not blocked', async () => {
+    renderTill({ activeMember: { id: 'm1', name: 'Alice', membership_number: 'M0001', tab_balance: 5 } })
+    await act(async () => {})
+    expect(findMemberByNumber).not.toHaveBeenCalled()
   })
 })
 

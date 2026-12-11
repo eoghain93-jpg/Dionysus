@@ -695,6 +695,54 @@ describe('describeEntry — changes to the books (kind: row)', () => {
       expect(fieldLabel('tab_auto_unblocked_at')).toBe('time the tab unblocked itself')
     })
 
+    it('describes a tab limit being set, changed and removed', () => {
+      const limit = (from, to) => row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'POST /rpc/set_tab_limit', changed: ['tab_limit'],
+        old: { tab_limit: from }, new: { tab_limit: to },
+      })
+      const set = describeEntry(limit(null, 50), { names })
+      expect(set.title).toBe('Set a £50.00 limit on Mo Member’s tab')
+      expect(set.lines).toEqual([
+        'The till refuses a tab sale that would take this tab over the limit (cash or card instead). Paying the tab off is never stopped',
+      ])
+      expect(set.category).toBe('tabs')
+
+      const changed = describeEntry(limit(50, 75.5), { names })
+      expect(changed.title).toBe('Changed the limit on Mo Member’s tab from £50.00 to £75.50')
+      expect(changed.category).toBe('tabs')
+
+      const removed = describeEntry(limit(50, null), { names })
+      expect(removed.title).toBe('Removed the limit on Mo Member’s tab')
+      expect(removed.lines).toEqual(['Drinks can go on this tab without a limit again'])
+      expect(removed.category).toBe('tabs')
+
+      // A limit of zero is a limit, not "no limit".
+      expect(title(limit(null, 0))).toBe('Set a £0.00 limit on Mo Member’s tab')
+      expect(title(limit(0, null))).toBe('Removed the limit on Mo Member’s tab')
+    })
+
+    it('describes a limit changed along with something else', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'PATCH /members', changed: ['notes', 'tab_limit'],
+        old: { notes: null, tab_limit: null }, new: { notes: 'Regular', tab_limit: 50 },
+      })
+      expect(describeEntry(entry, { names }).lines).toContain('Tab limit set to £50.00')
+    })
+
+    it('describes who may unblock tabs and set limits being changed', () => {
+      const flag = (from, to) => row('members', 'update', {
+        pk: KIM, subject: 'Kim Newstarter', changed: ['can_unblock_tabs'],
+        old: { can_unblock_tabs: from }, new: { can_unblock_tabs: to },
+      })
+      expect(title(flag(false, true))).toBe('Allowed Kim Newstarter to unblock tabs and set tab limits')
+      expect(title(flag(true, false))).toBe('Stopped Kim Newstarter unblocking tabs and setting tab limits')
+    })
+
+    it('has plain labels for the tab limit columns', () => {
+      expect(fieldLabel('tab_limit')).toBe('tab limit')
+      expect(fieldLabel('can_unblock_tabs')).toBe('permission to unblock tabs and set limits')
+    })
+
     it('marks a balance moved by hand rather than by a sale or a payment', () => {
       const entry = row('members', 'update', {
         pk: MO, subject: 'Mo Member', via: 'POST /rpc/adjust_tab_balance', severity: 1, changed: ['tab_balance'],
@@ -1319,6 +1367,9 @@ describe('describeEntry — what the till app reported (kind: event)', () => {
     ['cart.order_parked', event('cart.order_parked', { park_id: 'park-1', label: 'Order 3', lines: 2, value: 15.8, member: null, member_id: null, items: [{ product: 'Guinness', quantity: 2, value: 14.8 }] }), 'Parked an order “Order 3” without payment: 2 lines worth £15.80', 'sales'],
     ['cart.order_resumed', event('cart.order_resumed', { park_id: 'park-1', label: 'Order 3', lines: 2, value: 15.8, member: null, member_id: null, items: [] }), 'Brought parked order “Order 3” back onto the till: 2 lines worth £15.80', 'sales'],
     ['tab.sale_refused_blocked', event('tab.sale_refused_blocked', { member_id: MO, member_name: 'Mo Member', total: 12.5 }, { severity: 1 }), 'Refused to put £12.50 on Mo Member’s tab — the tab is blocked', 'tabs'],
+    ['tab.sale_refused_over_limit', event('tab.sale_refused_over_limit', { member_id: MO, member_name: 'Mo Member', total: 19.8, balance: 15, limit: 30, would_be: 34.8 }, { severity: 1 }), 'Refused to put £19.80 on Mo Member’s tab — it would go over the £30.00 limit', 'tabs'],
+    ['tab.added_despite_restriction (blocked)', event('tab.added_despite_restriction', { member_id: MO, member_name: 'Mo Member', amount: 5, balance_after: 23, blocked: true, over_limit: false, reason: 'Missed round' }, { severity: 2 }), 'Added £5.00 by hand to Mo Member’s tab, which is blocked', 'tabs'],
+    ['tab.added_despite_restriction (over limit)', event('tab.added_despite_restriction', { member_id: MO, member_name: 'Mo Member', amount: 5, balance_after: 23, blocked: false, over_limit: true, limit: 20, reason: 'Missed round' }, { severity: 2 }), 'Added £5.00 by hand to Mo Member’s tab, taking it over its £20.00 limit', 'tabs'],
     ['tab.amount_revealed (overdue total)', event('tab.amount_revealed', { member_id: null, what: 'overdue_total' }), 'Revealed the total owed on overdue tabs', 'tabs'],
     ['cart.member_cleared', event('cart.member_cleared', { member_id: MO, member_name: 'Mo Member', lines_at_member_price: 2 }, { severity: 1 }), 'Took Mo Member off the order', 'sales'],
     ['cart.bundle_added', event('cart.bundle_added', { bundle: 'bottles_5_for_4', lines: 2, value: 16, items: [{ product: 'Corona', quantity: 3 }, { product: 'Peroni', quantity: 2 }] }), 'Added a deal to the order: 5 bottles for the price of 4 (£16.00)', 'sales'],
@@ -1366,6 +1417,27 @@ describe('describeEntry — what the till app reported (kind: event)', () => {
     expectPlain(d)
     // ...and still plain when no names are to hand
     expectPlain(describeEntry(entry, {}))
+  })
+
+  it('gives the figures behind a refused or flagged tab entry', () => {
+    const refused = describeEntry(event('tab.sale_refused_over_limit', {
+      member_id: MO, member_name: 'Mo Member', total: 19.8, balance: 15, limit: 30, would_be: 34.8,
+    }, { severity: 1 }), { names })
+    expect(refused.lines).toEqual([
+      'The tab stood at £15.00; this would have taken it to £34.80',
+      'Nothing was charged; the till asked for cash or card instead',
+    ])
+
+    const added = describeEntry(event('tab.added_despite_restriction', {
+      member_id: MO, member_name: 'Mo Member', amount: 5, balance_after: 23,
+      blocked: true, over_limit: true, limit: 20, reason: 'Missed round',
+    }, { severity: 2 }), { names })
+    expect(added.title).toBe('Added £5.00 by hand to Mo Member’s tab, which is blocked')
+    expect(added.lines).toEqual([
+      'It is also over its £20.00 limit',
+      'The tab now stands at £23.00',
+      'Reason given: Missed round',
+    ])
   })
 
   it('adds the detail that matters under the sentence', () => {

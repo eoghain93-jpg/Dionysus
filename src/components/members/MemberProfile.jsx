@@ -8,6 +8,8 @@ import { useToastStore } from '../../hooks/useToast'
 import { useCanUnblockTabs } from '../../hooks/useCanUnblockTabs'
 import SettleTabModal from './SettleTabModal'
 import AdjustTabModal from './AdjustTabModal'
+import TabLimitEditor from './TabLimitEditor'
+import { hasTabLimit } from '../../lib/tabLimit'
 import SetPinModal from './SetPinModal'
 import { isRenewalDueSoon } from './MemberList'
 import BlurredAmount from '../ui/BlurredAmount'
@@ -38,6 +40,11 @@ export default function MemberProfile({ member, onClose, onEdit, onSettleTab }) 
 
   useEffect(() => { setTabBlockedState(!!member.tab_blocked) }, [member.id, member.tab_blocked])
 
+  // This screen's own copy of the limit, so a change shows at once (the
+  // parent refreshes its list afterwards through onSettleTab).
+  const [tabLimit, setTabLimitState] = useState(member.tab_limit ?? null)
+  useEffect(() => { setTabLimitState(member.tab_limit ?? null) }, [member.id, member.tab_limit])
+
   async function handleToggleBlock() {
     const blocked = !tabBlocked
     setSavingBlock(true)
@@ -48,7 +55,9 @@ export default function MemberProfile({ member, onClose, onEdit, onSettleTab }) 
     } catch (err) {
       console.error('Failed to update tab block:', err)
       useToastStore.getState().addToast(
-        err?.code === '42501' ? 'Only Admin or Nikki can unblock a tab' : 'Could not update the tab block — try again',
+        err?.code === '42501'
+          ? 'Only Admin or Nikki can unblock a tab — if that is you, sign out and sign in again with your PIN'
+          : 'Could not update the tab block — try again',
         'error'
       )
     } finally {
@@ -211,6 +220,23 @@ export default function MemberProfile({ member, onClose, onEdit, onSettleTab }) 
                 </p>
               )}
             </div>
+
+            {/* An existing limit is shown to all staff, so they can see why
+                Tab was refused. Setting one is for Admin and Nikki. */}
+            {(canUnblock || hasTabLimit(tabLimit)) && (
+              <div>
+                <p className={fieldLabel}>Tab Limit</p>
+                <TabLimitEditor
+                  member={member}
+                  limit={tabLimit}
+                  canEdit={canUnblock}
+                  onSaved={next => {
+                    setTabLimitState(next)
+                    onSettleTab()
+                  }}
+                />
+              </div>
+            )}
           </div>
 
           {/* Favourite drinks */}
@@ -324,7 +350,7 @@ export default function MemberProfile({ member, onClose, onEdit, onSettleTab }) 
       {/* Adjust tab modal */}
       {adjustModalOpen && (
         <AdjustTabModal
-          member={member}
+          member={{ ...member, tab_blocked: tabBlocked, tab_limit: tabLimit }}
           onClose={() => setAdjustModalOpen(false)}
           onAdjusted={() => {
             setAdjustModalOpen(false)

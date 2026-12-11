@@ -6,6 +6,7 @@ import { logEvent } from '../../lib/audit/log'
 import CashPaymentModal from './CashPaymentModal'
 import OneMoreSettleModal from './OneMoreSettleModal'
 import BlurredAmount from '../ui/BlurredAmount'
+import { hasTabLimit, wouldExceedTabLimit, OVER_LIMIT_HINT } from '../../lib/tabLimit'
 
 // How long "Confirm void" stays armed before it quietly stands down.
 const VOID_ARM_MS = 3000
@@ -71,12 +72,19 @@ export default function OrderPanel({
   const total = getTotal()
   const tabBlocked = !!activeMember?.tab_blocked
   const hasItems = orderItems.length > 0
+  // A limit Admin or Nikki has put on this member's tab (null = none).
+  // Judged here from the member row already on the order, so it is instant
+  // and works offline; the check that decides is in TillPage.handleCheckout,
+  // which also asks the server and counts sales this till has not sent yet.
+  const tabLimit = activeMember?.tab_limit
+  const overLimit = !tabBlocked && hasItems && wouldExceedTabLimit(activeMember?.tab_balance, total, tabLimit)
   const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0)
   // "One more and settle": offered whenever the member on the sale owes
   // something (the whole tab, or part of it, chosen on the settle screen). Settling writes straight to the database, so it needs the
   // till online; a blocked tab can still be paid off this way.
   const canSettle = !!onSettleAndPay && !!activeMember && Number(activeMember.tab_balance) > 0
   const hint = tabBlocked ? 'Take cash or card for this sale'
+    : overLimit ? OVER_LIMIT_HINT
     : !activeMember ? 'Add a member to use Tab'
     : canSettle && !isOnline ? 'Settling a tab needs the till online'
     : ''
@@ -270,7 +278,7 @@ export default function OrderPanel({
             <div className="flex-1 min-w-0">
               <div className="text-blue-300 text-xs font-bold uppercase tracking-wider">Member</div>
               <div className="text-white font-bold text-[17px] leading-tight truncate">{activeMember.name}</div>
-              {Number(activeMember.tab_balance) > 0 && (
+              {(Number(activeMember.tab_balance) > 0 || hasTabLimit(tabLimit)) && (
                 <div className="text-blue-300 text-sm mt-0.5 flex items-center gap-1">
                   <span>Tab:</span>
                   {/* Capture phase: BlurredAmount stops the click from bubbling. */}
@@ -279,9 +287,11 @@ export default function OrderPanel({
                     onClickCapture={() => logEvent('tab.amount_revealed', { member_id: activeMember.id })}
                   >
                     <BlurredAmount className="text-blue-300">
-                      £{Number(activeMember.tab_balance).toFixed(2)}
+                      £{Number(activeMember.tab_balance || 0).toFixed(2)}
                     </BlurredAmount>
                   </span>
+                  {/* The limit is not hidden: it is a house rule, not what someone owes. */}
+                  {hasTabLimit(tabLimit) && <span>{`of £${Number(tabLimit).toFixed(2)} limit`}</span>}
                 </div>
               )}
             </div>
@@ -440,7 +450,7 @@ export default function OrderPanel({
             <button
               key={method}
               onClick={() => method === 'cash' ? setShowCashModal(true) : handleCheckout(method)}
-              disabled={paying || !hasItems || (needsMember && (!activeMember || tabBlocked))}
+              disabled={paying || !hasItems || (needsMember && (!activeMember || tabBlocked || overLimit))}
               className={`${cls} disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer
                 font-extrabold rounded-2xl text-lg transition-colors duration-200
                 active:scale-95 flex flex-col items-center justify-center gap-1 min-h-[76px]`}
@@ -462,7 +472,7 @@ export default function OrderPanel({
           </button>
         )}
         {(hint || !canSettle) && (
-          <p className={`text-sm font-semibold text-center min-h-[20px] ${tabBlocked ? 'text-red-300' : 'text-slate-400'}`}>
+          <p className={`text-sm font-semibold text-center min-h-[20px] ${tabBlocked || overLimit ? 'text-red-300' : 'text-slate-400'}`}>
             {hint}
           </p>
         )}
