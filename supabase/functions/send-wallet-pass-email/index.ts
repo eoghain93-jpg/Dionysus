@@ -17,7 +17,7 @@
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { create as createJwt, getNumericDate } from 'https://deno.land/x/djwt@v3.0.2/mod.ts'
+import { walletEnv, loadCardData, googleSaveUrl as googleSaveUrl_ } from '../_shared/googleWallet.ts'
 import { encodeBase64 } from 'https://deno.land/std@0.224.0/encoding/base64.ts'
 
 const CORS_HEADERS = {
@@ -29,7 +29,6 @@ const CORS_HEADERS = {
 const PUB_NAME = 'Fairmile Sports & Social Club'
 const LOGO_URL = 'https://club-epos.vercel.app/fairmile-logo.png'
 const FROM_ADDRESS = 'epos@fairmile.club'
-const CLASS_SUFFIX = 'fairmile-membership-v1'
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS_HEADERS })
@@ -94,44 +93,11 @@ serve(async (req) => {
   const pkpassBuffer = new Uint8Array(await wwRes.arrayBuffer())
   const pkpassBase64 = encodeBase64(pkpassBuffer)
 
-  // --- Google Wallet save URL (RS256 JWT) ---
-  const issuerId = Deno.env.get('GOOGLE_WALLET_ISSUER_ID')
-  const saJson   = Deno.env.get('GOOGLE_WALLET_SERVICE_ACCOUNT_JSON')
-  if (!issuerId || !saJson) return json({ error: 'Google Wallet env not configured' }, 500)
-
-  const sa = JSON.parse(saJson) as { client_email: string; private_key: string }
-  const classId  = `${issuerId}.${CLASS_SUFFIX}`
-  const objectId = `${issuerId}.${member.id}`
-
-  const claims = {
-    iss: sa.client_email,
-    aud: 'google',
-    typ: 'savetowallet',
-    iat: getNumericDate(0),
-    payload: {
-      genericClasses: [{
-        id: classId,
-        classTemplateInfo: { cardTemplateOverride: {} },
-        hexBackgroundColor: '#0F172A',
-        logo: { sourceUri: { uri: LOGO_URL } },
-      }],
-      genericObjects: [{
-        id: objectId,
-        classId,
-        state: 'ACTIVE',
-        cardTitle: { defaultValue: { language: 'en-GB', value: PUB_NAME } },
-        header:    { defaultValue: { language: 'en-GB', value: member.name } },
-        subheader: { defaultValue: { language: 'en-GB', value: `${tierLabel} · ${member.membership_number}` } },
-        barcode: { type: 'QR_CODE', value: member.membership_number },
-        hexBackgroundColor: '#0F172A',
-        logo: { sourceUri: { uri: LOGO_URL } },
-      }],
-    },
-  }
-
-  const privateKey = await importRsaPrivateKey(sa.private_key)
-  const jwt = await createJwt({ alg: 'RS256', typ: 'JWT' }, claims, privateKey)
-  const googleSaveUrl = `https://pay.google.com/gp/v/save/${jwt}`
+  // --- Google Wallet save link: the new card (_shared/walletCard.js) ---
+  const env = walletEnv()
+  if (!env) return json({ error: 'Google Wallet env not configured' }, 500)
+  const card = await loadCardData(supabase, member.id)
+  const googleSaveUrl = await googleSaveUrl_(env, card?.member ?? member, card?.loyalty ?? null)
 
   // --- Email via Resend ---
   const resendKey = Deno.env.get('RESEND_API_KEY')
@@ -175,21 +141,6 @@ serve(async (req) => {
 
   return json({ sent: true, to: body.override_email ?? member.email })
 })
-
-async function importRsaPrivateKey(pem: string): Promise<CryptoKey> {
-  const cleaned = pem
-    .replace('-----BEGIN PRIVATE KEY-----', '')
-    .replace('-----END PRIVATE KEY-----', '')
-    .replace(/\s+/g, '')
-  const der = Uint8Array.from(atob(cleaned), (c) => c.charCodeAt(0))
-  return await crypto.subtle.importKey(
-    'pkcs8',
-    der.buffer,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  )
-}
 
 interface EmailParams {
   memberName: string

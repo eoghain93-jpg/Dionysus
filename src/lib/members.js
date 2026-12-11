@@ -2,6 +2,7 @@ import { supabase } from './supabase'
 import { db } from './db'
 import { useSyncStore } from '../stores/syncStore'
 import { getTillId } from './till'
+import { syncWalletCard } from './loyaltyApi'
 
 // PostgREST's answer when no function with those argument names exists.
 function isMissingFunction(error) {
@@ -192,5 +193,7 @@ export async function settleTab(member_id, amount, payment_method, staff_id) {
     ({ data, error } = await supabase.rpc('settle_tab', args))
   }
   if (error) throw error
+  // The tab on the member's wallet card catches up. Not waited for.
+  syncWalletCard(member_id)
   return Number(data)
 }

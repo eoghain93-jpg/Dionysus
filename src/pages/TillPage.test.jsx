@@ -37,6 +37,7 @@ vi.mock('../lib/favourites', () => ({
 vi.mock('../lib/loyaltyApi', () => ({
   fetchMemberLoyalty: vi.fn().mockResolvedValue(null),
   redeemLoyaltyReward: vi.fn(),
+  syncWalletCard: vi.fn(),
 }))
 vi.mock('../lib/members', () => ({
   findMemberByNumber: vi.fn().mockResolvedValue(null),

@@ -12,7 +12,7 @@ import { fetchPopularProductIds, fetchMemberUsual, planUsual } from '../lib/favo
 import { SHOT_BUNDLE_QTY, SHOT_BUNDLE_TOTAL, isShotBundleEligible } from '../lib/shotBundle'
 import { findMemberByNumber, settleTab } from '../lib/members'
 import { rewardRefusalMessage } from '../lib/loyalty'
-import { fetchMemberLoyalty, redeemLoyaltyReward } from '../lib/loyaltyApi'
+import { fetchMemberLoyalty, redeemLoyaltyReward, syncWalletCard } from '../lib/loyaltyApi'
 import { printReceipt, getPrinterIp } from '../lib/starPrinter'
 import { logEvent } from '../lib/audit/log'
 import { useToastStore } from '../hooks/useToast'
@@ -373,6 +373,10 @@ export default function TillPage() {
     useTillStore.getState().setLastSale({ items: currentItems, member: memberAfter, total, paymentMethod, tabSettled })
     setUndo(null)
     clearOrder()
+
+    // The wallet card on the member's phone catches up with this sale (a
+    // stamp, a reward used, a round on their tab). Not waited for.
+    if (saved === 'online' && order.member_id) syncWalletCard(order.member_id)
 
     // Logged last, once the till is ready for the next customer. The order
     // row says what was sold; this says how the sale ended up (stored online,

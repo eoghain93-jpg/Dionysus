@@ -36,3 +36,16 @@ export async function redeemLoyaltyReward({ id, memberId, orderId, productId, va
   if (error) throw error
   return data
 }
+
+/**
+ * Tell the wallet card on the member's phone to catch up (stamps, level,
+ * tab) after something changed. Fire and forget: answers nothing, never
+ * throws, and is never waited for, so a slow or missing card service
+ * (the sync-wallet-pass function) cannot hold up the till.
+ */
+export function syncWalletCard(memberId) {
+  if (!memberId) return
+  try {
+    Promise.resolve(supabase.functions.invoke('sync-wallet-pass', { body: { member_id: memberId } })).catch(() => {})
+  } catch { /* the card catches up on the next sale */ }
+}
