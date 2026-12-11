@@ -8,7 +8,8 @@
 --   2. set_tab_limit(member, limit): the one way a till can write it
 --   3. members_guard_tab_limit: a till, member or anonymous caller cannot
 --      write tab_limit any other way, and cannot change can_unblock_tabs
---      at all (until now a till could give itself that permission)
+--      or a member's id at all (until now a till could give itself that
+--      permission, or move the row that has it onto its own session's id)
 --   4. unblock_tab restated with the same PIN-verified-session rule
 --
 -- The limit is ENFORCED BY THE TILL, like tab blocks, and not by
@@ -117,6 +118,15 @@ grant execute on function public.set_tab_limit(uuid, numeric) to authenticated;
 --     may unblock tabs and set limits, and until now any till session
 --     could give itself the flag with a plain UPDATE (or create a new
 --     staff member who already had it). It is changed from the SQL editor.
+--   * cannot change members.id at all. A staff session names its staff
+--     member by id and nothing else (auditlog.staff_sessions.staff_id has
+--     no foreign key to members), so "who is signed in" is "whichever row
+--     has that id now". A till could create a staff member, give them a
+--     first PIN, sign in as them, move that row away and then move Admin's
+--     or Nikki's row onto the session's id: the session would then pass
+--     for Admin or Nikki, whose PIN was never entered, and the log would
+--     name them. Foreign keys only stopped that for a row something
+--     already pointed at. No client code changes a member's id.
 --   * cannot change members.tab_limit except through set_tab_limit, which
 --     says so with tabs.limit_ok.
 --
@@ -136,26 +146,33 @@ as $$
 declare
   v_limit_changed boolean;
   v_permission_changed boolean;
+  v_id_changed boolean;
 begin
   if TG_OP = 'INSERT' then
     v_limit_changed := new.tab_limit is not null;
     v_permission_changed := coalesce(new.can_unblock_tabs, false);
+    v_id_changed := false;
   else
     v_limit_changed := new.tab_limit is distinct from old.tab_limit;
     v_permission_changed := new.can_unblock_tabs is distinct from old.can_unblock_tabs;
+    v_id_changed := new.id is distinct from old.id;
   end if;
 
   -- Nothing to judge: do not even work out who is calling.
-  if not (v_limit_changed or v_permission_changed) then
+  if not (v_limit_changed or v_permission_changed or v_id_changed) then
     return new;
   end if;
 
   if (auditlog.ctx()).actor in ('till', 'member', 'anon') then
+    if v_id_changed then
+      raise exception 'A member''s id cannot be changed from the till'
+        using errcode = 'insufficient_privilege';
+    end if;
     if v_permission_changed then
       raise exception 'Who can unblock tabs and set tab limits cannot be changed from the till'
         using errcode = 'insufficient_privilege';
     end if;
-    if coalesce(current_setting('tabs.limit_ok', true), '') <> 'on' then
+    if v_limit_changed and coalesce(current_setting('tabs.limit_ok', true), '') <> 'on' then
       raise exception 'Only Admin or Nikki can set a tab limit'
         using errcode = 'insufficient_privilege';
     end if;
@@ -165,7 +182,7 @@ end;
 $$;
 
 -- Column-specific on UPDATE: it fires only when the statement itself names
--- tab_limit or can_unblock_tabs, which any direct write of them must.
+-- id, tab_limit or can_unblock_tabs, which any direct write of them must.
 --
 -- THE NAME MATTERS. Postgres fires BEFORE triggers of the same kind in
 -- name order, and members_tab_auto_unblock (20261207120000) must fire
@@ -176,7 +193,7 @@ $$;
 -- members_tab_auto_unblock.
 drop trigger if exists members_guard_tab_limit on public.members;
 create trigger members_guard_tab_limit
-  before insert or update of tab_limit, can_unblock_tabs on public.members
+  before insert or update of id, tab_limit, can_unblock_tabs on public.members
   for each row execute function public.members_guard_tab_limit();
 
 -- ── 4. unblock_tab: a PIN-verified session ───────────────────────────────

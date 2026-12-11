@@ -206,6 +206,66 @@ select pg_temp.ok(pg_temp.refusal(
   = 'Who can unblock tabs and set tab limits cannot be changed from the till',
   'a till cannot take the unblock permission away either');
 
+-- Nor can a till get the permission by swapping member ids. A staff
+-- session names its staff member by id only (auditlog.staff_sessions has
+-- no foreign key to members), so whoever can move Nikki's row onto the id
+-- their own session was opened for becomes Nikki without her PIN. Zed is
+-- an ordinary staff member with a PIN-verified session of his own.
+select pg_temp.caller('database');
+insert into members (id, name, membership_number, membership_tier) values
+  ('7ab20000-0000-0000-0000-0000000000f1', 'Zed Swap Test', 'T-TL-Z', 'staff');
+update members set pin_hash = crypt('1111', gen_salt('bf', 4))
+ where id = '7ab20000-0000-0000-0000-0000000000f1';
+insert into auditlog.staff_sessions (staff_id, device, till_id, token_hash, trust) values
+  ('7ab20000-0000-0000-0000-0000000000f1', '7ab20000-0000-0000-0000-0000000000d1', 'till-8',
+   sha256(convert_to('tl-zed', 'utf8')), 'pin');
+
+select pg_temp.caller('till', 'PATCH', '/members', 'tl-zed');
+select pg_temp.ok(pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-0000000000f2'
+        where id = '7ab20000-0000-0000-0000-0000000000f1'$sql$)
+  = 'A member''s id cannot be changed from the till',
+  'a till cannot move a member to another id');
+select pg_temp.caller('database');
+delete from members where id = '7ab20000-0000-0000-0000-0000000000f1';
+select pg_temp.caller('till', 'PATCH', '/members', 'tl-zed');
+select pg_temp.ok(pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-0000000000f1'
+        where id = '7ab20000-0000-0000-0000-0000000000e1'$sql$)
+  = 'A member''s id cannot be changed from the till',
+  'a till cannot move Nikki''s row onto the id its own session was opened for');
+select pg_temp.ok(pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-0000000000f1', name = 'Nikki (moved)'
+        where id = '7ab20000-0000-0000-0000-0000000000e1'$sql$)
+  = 'A member''s id cannot be changed from the till',
+  'nor as part of an ordinary-looking edit');
+select pg_temp.caller('till', 'POST', '/rpc/set_tab_limit', 'tl-zed');
+select pg_temp.ok(pg_temp.refusal($sql$select set_tab_limit('7ab20000-0000-0000-0000-000000000001', 888)$sql$)
+                  = 'Only Admin or Nikki can set a tab limit',
+  'so a session opened for someone else cannot set a tab limit');
+select pg_temp.caller('till', 'POST', '/rpc/unblock_tab', 'tl-zed');
+select pg_temp.ok(pg_temp.refusal($sql$select unblock_tab('7ab20000-0000-0000-0000-000000000003')$sql$)
+                  = 'Only Admin or Nikki can unblock a tab',
+  'or unblock a tab');
+-- A member-app user: row security already hides every row but their own,
+-- so this matches nothing rather than being refused. Either way no row
+-- moves (asserted just below).
+select pg_temp.caller('member', 'PATCH', '/members');
+select pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-0000000000f1'
+        where id = '7ab20000-0000-0000-0000-0000000000e1'$sql$);
+select pg_temp.caller('database');
+select pg_temp.ok((select count(*) = 1 from members where id = '7ab20000-0000-0000-0000-0000000000e1')
+              and not exists (select 1 from members where id = '7ab20000-0000-0000-0000-0000000000f1')
+              and (select tab_limit = 10.00 from members where id = '7ab20000-0000-0000-0000-000000000001'),
+  'none of the refused attempts moved a row or changed the limit');
+-- A row re-sent with its own id is not a change.
+select pg_temp.caller('till', 'PATCH', '/members', 'tl-nikki');
+select pg_temp.ok(pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-000000000002', notes = 'id re-sent unchanged'
+        where id = '7ab20000-0000-0000-0000-000000000002'$sql$) is null,
+  're-sending a member''s own id unchanged is not refused');
+
 -- A member form that re-sends the row with both values unchanged is fine,
 -- and so is an edit that never mentions them.
 select pg_temp.ok(pg_temp.refusal(
@@ -242,6 +302,11 @@ select pg_temp.ok(pg_temp.refusal(
   and pg_temp.refusal(
   $sql$update members set tab_limit = 10 where id = '7ab20000-0000-0000-0000-000000000001'$sql$) is null,
   'the SQL editor can still change the permission and a limit');
+select pg_temp.ok(pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-0000000000f3' where id = '7ab20000-0000-0000-0000-0000000000e3'$sql$) is null
+  and pg_temp.refusal(
+  $sql$update members set id = '7ab20000-0000-0000-0000-0000000000e3' where id = '7ab20000-0000-0000-0000-0000000000f3'$sql$) is null,
+  'and can still move a member to another id');
 
 -- A limit below zero cannot be stored by any route.
 select pg_temp.ok(pg_temp.refusal(
@@ -263,6 +328,12 @@ select pg_temp.ok(
   (select (tgtype & 1) = 1 and (tgtype & 2) = 2 and (tgtype & 4) = 4 and (tgtype & 16) = 16
      from pg_trigger where tgrelid = 'public.members'::regclass and tgname = 'members_guard_tab_limit'),
   'the limit guard covers new members as well as edits');
+select pg_temp.ok(
+  (select array_agg(a.attname::text order by a.attname)
+     from pg_trigger t join pg_attribute a on a.attrelid = t.tgrelid and a.attnum = any (t.tgattr)
+    where t.tgrelid = 'public.members'::regclass and t.tgname = 'members_guard_tab_limit')
+  = array['can_unblock_tabs', 'id', 'tab_limit'],
+  'and looks at id as well as tab_limit and can_unblock_tabs');
 
 -- ── E. Limits are a till rule: the database never refuses a sale ─────────
 
