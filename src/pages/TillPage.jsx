@@ -7,10 +7,12 @@ import { newOrderId, saveOrder } from '../lib/orders'
 import { getTillId } from '../lib/till'
 import { fetchTabAges, fetchTabStanding, queuedTabTotal, bumpCachedTabBalance, tabBlockAfterPayment } from '../lib/tabs'
 import { TAB_BLOCK_NOTICES } from '../lib/tabBlock'
-import { hasTabLimit, tabAfterSale, wouldExceedTabLimit, overLimitMessage } from '../lib/tabLimit'
+import { hasTabLimit, effectiveTabLimit, tabAfterSale, wouldExceedTabLimit, overLimitMessage } from '../lib/tabLimit'
 import { fetchPopularProductIds, fetchMemberUsual, planUsual } from '../lib/favourites'
 import { SHOT_BUNDLE_QTY, SHOT_BUNDLE_TOTAL, isShotBundleEligible } from '../lib/shotBundle'
 import { findMemberByNumber, settleTab } from '../lib/members'
+import { rewardRefusalMessage } from '../lib/loyalty'
+import { fetchMemberLoyalty, redeemLoyaltyReward } from '../lib/loyaltyApi'
 import { printReceipt, getPrinterIp } from '../lib/starPrinter'
 import { logEvent } from '../lib/audit/log'
 import { useToastStore } from '../hooks/useToast'
@@ -184,6 +186,19 @@ export default function TillPage() {
     // so there is nothing for the hooks lint rule to object to here.
   }, [activeMemberId, isOnline])
 
+  // The member's stamp card, status and any reward ready to use. Online
+  // only: it is worked out by the database from every till's sales. A slow
+  // or failed lookup just leaves the card off the order panel.
+  useEffect(() => {
+    if (!activeMemberId || !isOnline) return
+    let cancelled = false
+    fetchMemberLoyalty(activeMemberId).then(loyalty => {
+      if (cancelled || useTillStore.getState().activeMember?.id !== activeMemberId) return
+      useTillStore.getState().setActiveMemberLoyalty(loyalty)
+    })
+    return () => { cancelled = true }
+  }, [activeMemberId, isOnline])
+
   // Look up what this member usually orders, to offer it in one tap.
   useEffect(() => {
     setUsual([])
@@ -235,21 +250,25 @@ export default function TillPage() {
         return
       }
 
-      if (hasTabLimit(tab.tab_limit)) {
+      // Their own limit, else the one that comes with their loyalty level
+      // (read when the member was put on the order; none when offline).
+      const limit = effectiveTabLimit(tab.tab_limit, useTillStore.getState().activeMemberLoyalty)
+      if (hasTabLimit(limit)) {
         // Rounds this till has rung and not yet sent are in no balance the
         // server has given us, so they are added on. Landing exactly on
         // the limit is allowed.
         const owed = tabAfterSale(tab.tab_balance, await queuedTabTotal(currentMember.id))
-        if (wouldExceedTabLimit(owed, total, tab.tab_limit)) {
+        if (wouldExceedTabLimit(owed, total, limit)) {
           const wouldBe = tabAfterSale(owed, total)
           useTillStore.setState({
             activeMember: { ...currentMember, tab_balance: tab.tab_balance, tab_limit: tab.tab_limit },
           })
-          useToastStore.getState().addToast(overLimitMessage(currentMember.name, wouldBe, tab.tab_limit), 'error')
+          useToastStore.getState().addToast(overLimitMessage(currentMember.name, wouldBe, limit), 'error')
           // As for a blocked tab: the only record that this was tried.
           logEvent('tab.sale_refused_over_limit', {
             member_id: currentMember.id, member_name: currentMember.name, total: Number(total.toFixed(2)),
-            balance: owed, limit: Number(tab.tab_limit), would_be: wouldBe,
+            balance: owed, limit: Number(limit), would_be: wouldBe,
+            ...(hasTabLimit(tab.tab_limit) ? {} : { limit_from: 'loyalty_level' }),
           }, { severity: 1 })
           return
         }
@@ -270,6 +289,40 @@ export default function TillPage() {
       till_id: getTillId(),
       created_at: new Date().toISOString(),
     }
+    // A LOYALTY REWARD on this sale is used now, before the sale is saved:
+    // the database decides whether the member really has one (another till
+    // may have just used it). If it says no, or cannot be asked, the line
+    // goes back to full price and the order stays on the till for staff to
+    // take payment again. Nothing has been recorded at that point.
+    const rewardLine = currentItems.find(i => i.reward)
+    if (rewardLine) {
+      try {
+        if (!currentMember) throw new Error('No member on this sale')
+        if (!isOnline) throw new Error('Offline')
+        await redeemLoyaltyReward({
+          id: newOrderId(),
+          memberId: currentMember.id,
+          orderId: order.id,
+          productId: rewardLine.product_id,
+          value: rewardLine.reward_value,
+          staffId: order.staff_id,
+          tillId: order.till_id,
+        })
+      } catch (err) {
+        useTillStore.getState().removeReward()
+        useToastStore.getState().addToast(rewardRefusalMessage(err), 'error')
+        logEvent('loyalty.reward_refused', {
+          member_id: currentMember?.id ?? null, member_name: currentMember?.name ?? null,
+          product: rewardLine.name, value: rewardLine.reward_value,
+          reason: String(err?.message ?? err).slice(0, 200),
+        }, { severity: 1 })
+        if (currentMember) fetchMemberLoyalty(currentMember.id).then(l => {
+          if (useTillStore.getState().activeMember?.id === currentMember.id) useTillStore.getState().setActiveMemberLoyalty(l)
+        })
+        return
+      }
+    }
+
     const items = currentItems.map(i => ({
       product_id: i.product_id,
       quantity: i.quantity,
@@ -333,6 +386,7 @@ export default function TillPage() {
       lines: items.length,
       saved,
       printed,
+      ...(rewardLine ? { loyalty_reward: { product: rewardLine.name, value: rewardLine.reward_value } } : {}),
       ...(tabSettled > 0 ? { tab_settled: Number(tabSettled.toFixed(2)) } : {}),
       ...(saved === 'failed'
         ? { member_id: order.member_id, items: items.slice(0, 40).map(i => ({ product_id: i.product_id, quantity: i.quantity, unit_price: i.unit_price })) }

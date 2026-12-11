@@ -1,7 +1,7 @@
 // src/lib/tabLimit.test.js
 import { describe, it, expect } from 'vitest'
 import {
-  hasTabLimit, tabAfterSale, wouldExceedTabLimit, isOverTabLimit, overLimitMessage, OVER_LIMIT_HINT,
+  hasTabLimit, tabAfterSale, wouldExceedTabLimit, isOverTabLimit, overLimitMessage, OVER_LIMIT_HINT, effectiveTabLimit,
 } from './tabLimit'
 
 describe('hasTabLimit', () => {
@@ -87,5 +87,21 @@ describe('wording', () => {
 
   it('has the line shown under a disabled Tab button', () => {
     expect(OVER_LIMIT_HINT).toBe('Over tab limit — take cash or card')
+  })
+})
+
+describe('effectiveTabLimit', () => {
+  it("uses the member's own limit when one is set, even a lower one or zero", () => {
+    expect(effectiveTabLimit(30, { tab_limit: 100 })).toBe(30)
+    expect(effectiveTabLimit(0, { tab_limit: 100 })).toBe(0)
+    expect(effectiveTabLimit('250.00', { tab_limit: 100 })).toBe(250)
+  })
+  it("falls back to the loyalty level's limit", () => {
+    expect(effectiveTabLimit(null, { tab_limit: 150 })).toBe(150)
+    expect(effectiveTabLimit(undefined, { tab_limit: '50.00' })).toBe(50)
+  })
+  it('is no limit when neither is set (level limits off, or loyalty not read)', () => {
+    expect(effectiveTabLimit(null, { tab_limit: null })).toBeNull()
+    expect(effectiveTabLimit(null, null)).toBeNull()
   })
 })

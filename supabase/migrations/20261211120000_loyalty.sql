@@ -3,20 +3,31 @@
 -- Asked for by Eoghain (11 Dec 2026). The rules, in one place:
 --
 --   * A VISIT is a trading day (06:00 UTC to 06:00 UTC, as everywhere else)
---     on which the member has at least one sale that is not voided and is
---     not a tab settlement. One visit a day however much is bought, so the
---     scheme rewards coming in, never drinking more. Nothing here is tied
---     to how much is bought in a session (Licensing Act 2003 mandatory
---     condition on irresponsible promotions).
+--     on which the member's sales add up to MORE THAN min_spend (£5). Voided
+--     sales and tab settlements do not count. One visit a day however much
+--     more is bought, so the scheme rewards coming in, never drinking more
+--     (Licensing Act 2003 mandatory condition on irresponsible promotions).
 --   * A card holds stamps_per_card stamps and starts with head_start of
 --     them already on it, so (stamps_per_card - head_start) visits fill a
---     card. A full card earns one REWARD: one item on the house, worth up
+--     card. A full card earns one REWARD: one drink on the house, worth up
 --     to reward_max_value at the price the member would have paid.
 --   * A reward can be used from the trading day AFTER the visit that
 --     earned it, and for reward_expiry_days after that visit.
---   * STATUS is how many visits fall in the last status_window_days:
---     'regular' from regular_visits, 'legend' from legend_visits, else
---     'member'.
+--   * STATUS (the LEVEL) is how many visits fall in the last
+--     status_window_days: 'regular' from regular_visits, 'local' from
+--     local_visits, 'legend' from legend_visits, else 'member'.
+--   * GRACE: a level, once reached, is kept for status_grace_days after the
+--     last day the count was high enough. So the level is the best one the
+--     count earned on any of the last status_grace_days days. While a
+--     member is living on grace the answer says how many more visits keep
+--     the level, and by when (keep_visits_needed, keep_by).
+--   * PERKS: a Local or Legend's reward covers a drink up to
+--     upper_reward_max_value instead of reward_max_value.
+--   * TAB LIMITS BY LEVEL (tier_tab_limits, OFF until Eoghain says go):
+--     when on, a member with no limit of their own (members.tab_limit, set
+--     by Admin or Nikki, which always wins) gets their level's limit. As
+--     with members.tab_limit the till enforces it before a tab sale;
+--     nothing here refuses a sale.
 --   * Staff (membership_tier = 'staff') are left out unless include_staff.
 --   * Visits count from start_date: the day this migration is applied.
 --
@@ -46,14 +57,24 @@ create table if not exists public.loyalty_settings (
   id text primary key default 'main' check (id = 'main'),
   stamps_per_card integer not null default 10 check (stamps_per_card between 2 and 50),
   head_start integer not null default 1 check (head_start >= 0),
+  min_spend numeric(10,2) not null default 5.00 check (min_spend >= 0),
   reward_max_value numeric(10,2) not null default 5.00 check (reward_max_value >= 0),
   reward_expiry_days integer not null default 60 check (reward_expiry_days >= 1),
-  regular_visits integer not null default 15 check (regular_visits >= 1),
-  legend_visits integer not null default 35 check (legend_visits >= 1),
+  upper_reward_max_value numeric(10,2) not null default 7.00 check (upper_reward_max_value >= 0),
+  regular_visits integer not null default 20 check (regular_visits >= 1),
+  local_visits integer not null default 40 check (local_visits >= 1),
+  legend_visits integer not null default 60 check (legend_visits >= 1),
   status_window_days integer not null default 90 check (status_window_days >= 1),
+  status_grace_days integer not null default 30 check (status_grace_days between 1 and 365),
+  tier_tab_limits boolean not null default false,
+  member_tab_limit numeric(10,2) not null default 50.00 check (member_tab_limit >= 0),
+  regular_tab_limit numeric(10,2) not null default 100.00 check (regular_tab_limit >= 0),
+  local_tab_limit numeric(10,2) not null default 150.00 check (local_tab_limit >= 0),
+  legend_tab_limit numeric(10,2) not null default 200.00 check (legend_tab_limit >= 0),
   include_staff boolean not null default false,
   start_date date not null default (((now() at time zone 'UTC') - interval '6 hours')::date),
-  constraint loyalty_head_start_below_card check (head_start < stamps_per_card)
+  constraint loyalty_head_start_below_card check (head_start < stamps_per_card),
+  constraint loyalty_levels_in_order check (regular_visits < local_visits and local_visits < legend_visits)
 );
 comment on table public.loyalty_settings is
   'The one row of numbers the loyalty scheme runs on. Changed from the SQL editor for now; tills and members can read it.';
@@ -117,14 +138,20 @@ select auditlog.attach_all();
 --   to_go               visits still needed to fill the card
 --   visits_total        visits since start_date
 --   visited_today       this trading day already has its stamp
+--   spent_today         what the member's sales today add up to so far
+--   min_spend           a day earns its stamp once spent_today is MORE than this
 --   rewards_available   rewards that can be used right now
 --   rewards_pending     earned today, usable from tomorrow
 --   next_expiry         last day the oldest usable reward can be used
---   reward_max_value
---   status              'member' | 'regular' | 'legend'
+--   reward_max_value    what one reward covers, at this member's level
+--   status              'member' | 'regular' | 'local' | 'legend'
 --   visits_in_window    visits in the last status_window_days
 --   next_status         the level above, or null at the top
 --   next_status_visits  visits_in_window needed for it
+--   status_at_risk      true while the level is held on grace alone
+--   keep_visits_needed  more visits that keep the level (null if not at risk)
+--   keep_by             last day to make them (null if not at risk)
+--   tab_limit           the level's tab limit; null while tier_tab_limits is off
 --   stamp_dates         the trading days stamped on the current card
 create or replace function public.member_loyalty(p_member_id uuid)
 returns jsonb
@@ -151,7 +178,16 @@ declare
   v_pending integer := 0;
   v_next_expiry date;
   v_status text;
+  v_rank integer := 0;
+  v_rank_g integer;
+  v_count_g integer;
+  v_last_ok date;
+  v_need integer;
+  v_keep_by date;
+  v_keep_needed integer;
+  v_reward_max numeric;
   v_used boolean;
+  v_spent_today numeric;
 begin
   if auth.uid() is not null
      and not is_till_device(auth.uid())
@@ -176,13 +212,23 @@ begin
 
   -- The member's visits, oldest first.
   select coalesce(array_agg(d order by d), '{}') into v_days
-    from (select distinct ((o.created_at at time zone 'UTC') - interval '6 hours')::date as d
+    from (select ((o.created_at at time zone 'UTC') - interval '6 hours')::date as d,
+                 sum(o.total_amount) as spent
             from orders o
            where o.member_id = p_member_id
              and o.status <> 'voided'
              and not coalesce(o.is_tab_settlement, false)
-             and exists (select 1 from order_items i where i.order_id = o.id)) v
-   where d >= s.start_date and d <= v_today;
+             and exists (select 1 from order_items i where i.order_id = o.id)
+           group by 1) v
+   where d >= s.start_date and d <= v_today and spent > s.min_spend;
+
+  select coalesce(sum(o.total_amount), 0) into v_spent_today
+    from orders o
+   where o.member_id = p_member_id
+     and o.status <> 'voided'
+     and not coalesce(o.is_tab_settlement, false)
+     and ((o.created_at at time zone 'UTC') - interval '6 hours')::date = v_today
+     and exists (select 1 from order_items i where i.order_id = o.id);
 
   v_visits := coalesce(array_length(v_days, 1), 0);
   v_on_card := v_visits % v_per;
@@ -223,9 +269,36 @@ begin
     v_k := v_k + 1;
   end loop;
 
-  v_status := case when v_in_window >= s.legend_visits then 'legend'
-                   when v_in_window >= s.regular_visits then 'regular'
-                   else 'member' end;
+  -- The level: the best one the 90-day count earned on any of the last
+  -- status_grace_days days (today first), and the latest day it did.
+  for g in 0 .. s.status_grace_days - 1 loop
+    select count(*) into v_count_g
+      from unnest(v_days) d
+     where d > v_today - g - s.status_window_days and d <= v_today - g;
+    v_rank_g := case when v_count_g >= s.legend_visits then 3
+                     when v_count_g >= s.local_visits then 2
+                     when v_count_g >= s.regular_visits then 1
+                     else 0 end;
+    if v_rank_g > v_rank then
+      v_rank := v_rank_g;
+      v_last_ok := v_today - g;
+    end if;
+  end loop;
+  v_status := (array['member', 'regular', 'local', 'legend'])[v_rank + 1];
+
+  -- Held on grace alone: today's count no longer earns it. Say how many
+  -- more visits, by the last day of grace, would. Visits that will have
+  -- aged out of the window by then do not help.
+  if v_rank > 0 and v_last_ok < v_today then
+    v_keep_by := v_last_ok + s.status_grace_days - 1;
+    v_need := (array[s.regular_visits, s.local_visits, s.legend_visits])[v_rank];
+    select greatest(v_need - count(*), 1)::integer into v_keep_needed
+      from unnest(v_days) d
+     where d > v_keep_by - s.status_window_days;
+  end if;
+
+  v_reward_max := case when v_rank >= 2 then greatest(s.upper_reward_max_value, s.reward_max_value)
+                       else s.reward_max_value end;
 
   return jsonb_build_object(
     'eligible', true,
@@ -234,14 +307,22 @@ begin
     'to_go', v_per - v_on_card,
     'visits_total', v_visits,
     'visited_today', v_visits > 0 and v_days[v_visits] = v_today,
+    'spent_today', v_spent_today,
+    'min_spend', s.min_spend,
     'rewards_available', v_available,
     'rewards_pending', v_pending,
     'next_expiry', v_next_expiry,
-    'reward_max_value', s.reward_max_value,
+    'reward_max_value', v_reward_max,
     'status', v_status,
     'visits_in_window', v_in_window,
-    'next_status', case v_status when 'member' then 'regular' when 'regular' then 'legend' end,
-    'next_status_visits', case v_status when 'member' then s.regular_visits when 'regular' then s.legend_visits end,
+    'next_status', (array['regular', 'local', 'legend'])[v_rank + 1],
+    'next_status_visits', (array[s.regular_visits, s.local_visits, s.legend_visits])[v_rank + 1],
+    'status_at_risk', v_keep_by is not null,
+    'keep_visits_needed', v_keep_needed,
+    'keep_by', v_keep_by,
+    'tab_limit', case when s.tier_tab_limits then
+                   (array[s.member_tab_limit, s.regular_tab_limit, s.local_tab_limit, s.legend_tab_limit])[v_rank + 1]
+                 end,
     'stamp_dates', coalesce((select jsonb_agg(d order by d)
                                from unnest(v_days[v_visits - v_on_card + 1 : v_visits]) d), '[]'::jsonb)
   );

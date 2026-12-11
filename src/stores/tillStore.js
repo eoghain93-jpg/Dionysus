@@ -80,6 +80,40 @@ export function staffCreditPrice(product, { activeMember, membersOnlyMode }) {
   }
 }
 
+/**
+ * Put a reward line back to a line that is paid for, at the price it had
+ * before the reward was put on it. Used whenever the reward can no longer
+ * stand: the member is taken off the sale, or the database refuses it.
+ */
+export function withoutRewards(items) {
+  if (!items.some(i => i.reward)) return items
+  const out = []
+  for (const i of items) {
+    if (!i.reward) { out.push(i); continue }
+    const { reward_value, reward_restore, ...line } = i
+    delete line.reward
+    delete line.line_id
+    const restored = {
+      ...line,
+      ...reward_restore,
+      name: reward_restore?.name ?? line.name,
+      unit_price: reward_value,
+      subtotal: reward_value * line.quantity,
+    }
+    // Back onto the plain line it was taken from, when that is still there
+    // at the same price; otherwise it is a plain line of its own.
+    const at = out.findIndex(o => o.product_id === restored.product_id && !o.line_id && !o.bundle_price_applied
+      && o.unit_price === restored.unit_price)
+    if (at >= 0) {
+      const quantity = out[at].quantity + restored.quantity
+      out[at] = { ...out[at], quantity, subtotal: quantity * out[at].unit_price }
+    } else {
+      out.push(restored)
+    }
+  }
+  return out
+}
+
 const newParkId = () =>
   (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.round(Math.random() * 1e9)}`)
 
@@ -102,9 +136,62 @@ export const useTillStore = create((set, get) => ({
   // for the "Sale complete" note and the "Same again" button.
   lastSale: null,
 
-  setActiveMember: (member) => set({ activeMember: member, activeMemberTab: null }),
-  clearMember: () => set({ activeMember: null, activeMemberTab: null }),
+  // The active member's stamp card, status and rewards (member_loyalty),
+  // looked up by TillPage. null: not looked up, offline, or not in the scheme.
+  activeMemberLoyalty: null,
+
+  // A reward belongs to the member it was put on for: when the member on
+  // the sale changes or is removed, a reward line goes back to full price.
+  setActiveMember: (member) => set(state => ({
+    activeMember: member,
+    activeMemberTab: null,
+    activeMemberLoyalty: state.activeMember?.id === member?.id ? state.activeMemberLoyalty : null,
+    orderItems: state.activeMember?.id === member?.id ? state.orderItems : withoutRewards(state.orderItems),
+  })),
+  clearMember: () => set(state => ({
+    activeMember: null, activeMemberTab: null, activeMemberLoyalty: null,
+    orderItems: withoutRewards(state.orderItems),
+  })),
   setActiveMemberTab: (activeMemberTab) => set({ activeMemberTab }),
+  setActiveMemberLoyalty: (activeMemberLoyalty) => set({ activeMemberLoyalty }),
+
+  /**
+   * Pay for ONE unit of an order line with the member's loyalty reward. The
+   * unit moves to its own £0.00 line, which remembers what it would have
+   * cost (reward_value) so the reward can be recorded, or undone. One reward
+   * a sale. `item` is the line itself (lines can share a key). Nothing is
+   * written to the database until the sale is paid (TillPage.handleCheckout).
+   */
+  applyReward: (item) => {
+    const { orderItems } = get()
+    if (!orderItems.includes(item) || orderItems.some(i => i.reward)) return false
+    if (item.reward || item.bundle_price_applied || item.staff_credit_for) return false
+    const rest = item.quantity > 1
+      ? [{ ...item, quantity: item.quantity - 1, subtotal: (item.quantity - 1) * item.unit_price }]
+      : []
+    const rewardLine = {
+      line_id: `reward:${newParkId()}`,
+      product_id: item.product_id,
+      name: `${item.name} (reward)`,
+      quantity: 1,
+      unit_price: 0,
+      subtotal: 0,
+      member_price_applied: false,
+      promo_price_applied: false,
+      reward: true,
+      reward_value: item.unit_price,
+      reward_restore: {
+        name: item.name,
+        member_price_applied: !!item.member_price_applied,
+        promo_price_applied: !!item.promo_price_applied,
+      },
+    }
+    set({ orderItems: [...orderItems.flatMap(i => (i === item ? rest : [i])), rewardLine] })
+    return true
+  },
+
+  /** Charge for the reward line after all (see withoutRewards). */
+  removeReward: () => set(state => ({ orderItems: withoutRewards(state.orderItems) })),
   setMembersOnlyMode: (value) => set({ membersOnlyMode: !!value }),
 
   loadPromos: async (fetchFn) => {
@@ -290,7 +377,8 @@ export const useTillStore = create((set, get) => ({
     } else {
       set(state => ({
         orderItems: state.orderItems.map(i =>
-          (i.line_id ?? i.product_id) === key
+          // A reward covers one item: its line never goes above 1.
+          (i.line_id ?? i.product_id) === key && !i.reward
             ? { ...i, quantity, subtotal: quantity * i.unit_price }
             : i
         )
@@ -335,6 +423,7 @@ export const useTillStore = create((set, get) => ({
       orderItems: [],
       activeMember: null,
       activeMemberTab: null,
+      activeMemberLoyalty: null,
     })
   },
 
@@ -351,6 +440,7 @@ export const useTillStore = create((set, get) => ({
       orderItems: parked.items,
       activeMember: parked.member,
       activeMemberTab: parked.memberTab,
+      activeMemberLoyalty: null,
     }))
   },
 
@@ -365,7 +455,8 @@ export const useTillStore = create((set, get) => ({
   repeatLastSale: (products, now = new Date()) => {
     const { lastSale } = get()
     if (!lastSale) return
-    set({ orderItems: [], activeMember: lastSale.member ?? null, activeMemberTab: null })
+    set({ orderItems: [], activeMember: lastSale.member ?? null, activeMemberTab: null, activeMemberLoyalty: null })
+    // A reward is not repeated: the item comes back at its normal price.
     for (const item of lastSale.items) {
       if (item.staff_credit_for) continue
       if (item.bundle_price_applied) {
@@ -380,7 +471,7 @@ export const useTillStore = create((set, get) => ({
     }
   },
 
-  clearOrder: () => set({ orderItems: [], activeMember: null, activeMemberTab: null }),
+  clearOrder: () => set({ orderItems: [], activeMember: null, activeMemberTab: null, activeMemberLoyalty: null }),
 
   getTotal: () => get().orderItems.reduce((sum, i) => sum + i.subtotal, 0),
 }))

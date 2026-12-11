@@ -454,3 +454,50 @@ describe('OrderPanel — one more and settle', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 })
+
+describe('OrderPanel — loyalty', () => {
+  const standing = {
+    eligible: true, status: 'local', stamps: 4, stamps_per_card: 10, visited_today: false, spent_today: 0, min_spend: 5,
+    rewards_available: 0, rewards_pending: 0, reward_max_value: 7, status_at_risk: false, tab_limit: null,
+  }
+  const pint = { product_id: 'p2', name: 'Lager', quantity: 2, unit_price: 5, subtotal: 10, member_price_applied: true, promo_price_applied: false }
+
+  it("shows the member's level and stamps", () => {
+    renderPanel({ activeMember: alice, activeMemberLoyalty: standing, orderItems: [pint] })
+    const card = within(screen.getByTestId('loyalty-card'))
+    expect(card.getByText('Local')).toBeInTheDocument()
+    expect(card.getByText('Stamps 4/10')).toBeInTheDocument()
+    expect(card.getByText('This sale adds a stamp')).toBeInTheDocument()
+    expect(screen.queryByTestId('loyalty-keep-level')).toBeNull()
+  })
+
+  it('warns when the level is about to be lost', () => {
+    renderPanel({
+      activeMember: alice,
+      activeMemberLoyalty: { ...standing, status_at_risk: true, keep_visits_needed: 3, keep_by: '2027-01-09' },
+    })
+    expect(screen.getByTestId('loyalty-keep-level')).toHaveTextContent('3 more visits by 9 Jan to stay a Local')
+  })
+
+  it('uses a reward on one drink and can take it off again', () => {
+    renderPanel({ activeMember: alice, activeMemberLoyalty: { ...standing, rewards_available: 1 }, orderItems: [pint] })
+    fireEvent.click(within(screen.getByTestId('loyalty-card')).getByRole('button', { name: /Reward ready/ }))
+    expect(items().find(i => i.reward)).toMatchObject({ quantity: 1, unit_price: 0, reward_value: 5 })
+    expect(items().find(i => !i.reward)).toMatchObject({ quantity: 1, subtotal: 5 })
+    expect(logEvent).toHaveBeenCalledWith('cart.reward_applied', { member_id: 'm1', member_name: 'Alice', product: 'Lager', value: 5 })
+    fireEvent.click(screen.getByRole('button', { name: /Take off/ }))
+    expect(items()).toHaveLength(1)
+    expect(items()[0]).toMatchObject({ quantity: 2, unit_price: 5 })
+  })
+
+  it("applies the level's tab limit when the member has none of their own", () => {
+    renderPanel({ activeMember: alice, activeMemberLoyalty: { ...standing, tab_limit: 20 }, orderItems: [pint] })
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeDisabled()
+    expect(screen.getByText('Over tab limit — take cash or card')).toBeInTheDocument()
+  })
+
+  it("lets the member's own limit win over the level's", () => {
+    renderPanel({ activeMember: { ...alice, tab_limit: 100 }, activeMemberLoyalty: { ...standing, tab_limit: 20 }, orderItems: [pint] })
+    expect(screen.getByRole('button', { name: 'Tab' })).toBeEnabled()
+  })
+})

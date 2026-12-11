@@ -34,6 +34,10 @@ vi.mock('../lib/favourites', () => ({
   fetchPopularProductIds: vi.fn().mockResolvedValue([]),
   fetchMemberUsual: vi.fn().mockResolvedValue([]),
 }))
+vi.mock('../lib/loyaltyApi', () => ({
+  fetchMemberLoyalty: vi.fn().mockResolvedValue(null),
+  redeemLoyaltyReward: vi.fn(),
+}))
 vi.mock('../lib/members', () => ({
   findMemberByNumber: vi.fn().mockResolvedValue(null),
   settleTab: vi.fn(),

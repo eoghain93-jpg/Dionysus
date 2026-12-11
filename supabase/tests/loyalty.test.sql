@@ -81,18 +81,28 @@ insert into members (id, name, membership_number, membership_tier, auth_user_id)
   ('10a10000-0000-0000-0000-000000000005', 'A Regular', 'T-LY-05', 'member', null),
   ('10a10000-0000-0000-0000-000000000006', 'A Legend', 'T-LY-06', 'member', null),
   ('10a10000-0000-0000-0000-000000000007', 'Works Here', 'T-LY-07', 'staff', null),
-  ('10a10000-0000-0000-0000-000000000008', 'Came Before Launch', 'T-LY-08', 'member', null);
+  ('10a10000-0000-0000-0000-000000000008', 'Came Before Launch', 'T-LY-08', 'member', null),
+  ('10a10000-0000-0000-0000-000000000009', 'On Grace', 'T-LY-09', 'member', null),
+  ('10a10000-0000-0000-0000-00000000000a', 'A Local', 'T-LY-10', 'member', null),
+  ('10a10000-0000-0000-0000-00000000000b', 'Long Gone', 'T-LY-11', 'member', null);
 
 -- The scheme as shipped, started long enough ago for these tests.
 update loyalty_settings
-   set stamps_per_card = 10, head_start = 1, reward_max_value = 5.00, reward_expiry_days = 60,
-       regular_visits = 15, legend_visits = 35, status_window_days = 90, include_staff = false,
+   set stamps_per_card = 10, head_start = 1, min_spend = 5.00, reward_max_value = 5.00, reward_expiry_days = 60,
+       upper_reward_max_value = 7.00, regular_visits = 20, local_visits = 40, legend_visits = 60,
+       status_window_days = 90, status_grace_days = 30, include_staff = false, tier_tab_limits = false,
+       member_tab_limit = 50, regular_tab_limit = 100, local_tab_limit = 150, legend_tab_limit = 200,
        start_date = current_date - 300;
 
--- One sale of a pint, p_days_ago trading days back. Returns the order id.
-create function pg_temp.visit(p_member uuid, p_days_ago integer) returns uuid language sql as $$
+create function pg_temp.trading_today() returns date language sql as $$
+  select ((now() at time zone 'UTC') - interval '6 hours')::date
+$$;
+
+-- One sale of a pint, p_days_ago trading days back, for p_total (enough
+-- for a stamp by default). Returns the order id.
+create function pg_temp.visit(p_member uuid, p_days_ago integer, p_total numeric default 8.80) returns uuid language sql as $$
   select create_order_with_items(
-    jsonb_build_object('member_id', p_member, 'payment_method', 'cash', 'total_amount', 4.40,
+    jsonb_build_object('member_id', p_member, 'payment_method', 'cash', 'total_amount', p_total,
                        'till_id', 'till-7', 'created_at', now() - make_interval(days => p_days_ago)),
     jsonb_build_array(jsonb_build_object('product_id', '10a10000-0000-0000-0000-0000000000a1',
                                          'quantity', 1, 'unit_price', 4.40, 'member_price_applied', true)))
@@ -136,9 +146,18 @@ values ('10a10000-0000-0000-0000-000000000001', 'till-7', 'cash', 20, 'paid', tr
 select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000001') @> '{"stamps": 2, "visits_total": 1}',
   'paying off a tab is not a visit');
 
-select pg_temp.visit('10a10000-0000-0000-0000-000000000001', 0);
-select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000001') @> '{"stamps": 3, "visits_total": 2, "visited_today": true}',
-  'a sale today is today''s stamp');
+select pg_temp.visit('10a10000-0000-0000-0000-000000000001', 5, 5.00);
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000001') @> '{"stamps": 2, "visits_total": 1}',
+  'a day''s spend of exactly £5 is not over £5: no stamp');
+
+select pg_temp.visit('10a10000-0000-0000-0000-000000000001', 0, 4.40);
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000001')
+    @> '{"stamps": 2, "visits_total": 1, "visited_today": false, "spent_today": 4.40, "min_spend": 5.00}',
+  'one pint under £5 today has not earned the stamp yet');
+select pg_temp.visit('10a10000-0000-0000-0000-000000000001', 0, 4.40);
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000001')
+    @> '{"stamps": 3, "visits_total": 2, "visited_today": true, "spent_today": 8.80}',
+  'a second round takes the day over £5: today''s stamp');
 select pg_temp.ok(jsonb_array_length(pg_temp.standing('10a10000-0000-0000-0000-000000000001') -> 'stamp_dates') = 2,
   'the card lists the day of each stamp');
 
@@ -204,15 +223,47 @@ select pg_temp.ok(exists (select 1 from auditlog.log l
 
 -- ── E. Status ────────────────────────────────────────────────────────────
 
-select pg_temp.visit('10a10000-0000-0000-0000-000000000005', d) from generate_series(1, 15) d;
+select pg_temp.visit('10a10000-0000-0000-0000-000000000005', d) from generate_series(1, 20) d;
 select pg_temp.visit('10a10000-0000-0000-0000-000000000005', d) from generate_series(120, 130) d;
 select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000005')
-    @> '{"status": "regular", "visits_in_window": 15, "next_status": "legend", "next_status_visits": 35}',
-  'fifteen visits in the last 90 days make a Regular; older visits do not count towards status');
+    @> '{"status": "regular", "visits_in_window": 20, "next_status": "local", "next_status_visits": 40, "status_at_risk": false, "keep_visits_needed": null, "reward_max_value": 5.00, "tab_limit": null}',
+  'twenty visits in the last 90 days make a Regular; older visits do not count towards status');
 
-select pg_temp.visit('10a10000-0000-0000-0000-000000000006', d) from generate_series(1, 35) d;
-select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000006') @> '{"status": "legend", "next_status": null}',
-  'thirty-five make a Local Legend');
+select pg_temp.visit('10a10000-0000-0000-0000-00000000000a', d) from generate_series(1, 40) d;
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-00000000000a')
+    @> '{"status": "local", "next_status": "legend", "next_status_visits": 60, "reward_max_value": 7.00}',
+  'forty make a Local, whose reward covers a dearer drink');
+
+select pg_temp.visit('10a10000-0000-0000-0000-000000000006', d) from generate_series(1, 60) d;
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000006')
+    @> '{"status": "legend", "next_status": null, "next_status_visits": null}',
+  'sixty make a Legend, the top level');
+
+-- Grace. Nineteen visits count today, but yesterday the count was twenty
+-- (the visit 90 days back had not aged out yet): still a Regular for 30
+-- days from then. Only the 14 recent visits will still count on the last
+-- day of grace, so six more are needed to stay.
+select pg_temp.visit('10a10000-0000-0000-0000-000000000009', d) from generate_series(1, 14) d;
+select pg_temp.visit('10a10000-0000-0000-0000-000000000009', d) from generate_series(85, 94) d;
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000009')
+    @> jsonb_build_object('status', 'regular', 'visits_in_window', 19, 'status_at_risk', true,
+                          'keep_visits_needed', 6, 'keep_by', (pg_temp.trading_today() + 28)::text),
+  'a level is kept for 30 days after the count last earned it, with the visits needed to keep it');
+
+select pg_temp.visit('10a10000-0000-0000-0000-00000000000b', d) from generate_series(125, 150) d;
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-00000000000b')
+    @> '{"status": "member", "status_at_risk": false, "next_status": "regular"}',
+  'once grace has run out the level is gone');
+
+-- Tab limits by level: off until switched on.
+update loyalty_settings set tier_tab_limits = true;
+select pg_temp.ok(pg_temp.standing('10a10000-0000-0000-0000-000000000001') @> '{"tab_limit": 50.00}'
+              and pg_temp.standing('10a10000-0000-0000-0000-000000000005') @> '{"tab_limit": 100.00}'
+              and pg_temp.standing('10a10000-0000-0000-0000-00000000000a') @> '{"tab_limit": 150.00}'
+              and pg_temp.standing('10a10000-0000-0000-0000-000000000006') @> '{"tab_limit": 200.00}'
+              and pg_temp.standing('10a10000-0000-0000-0000-000000000009') @> '{"tab_limit": 100.00}',
+  'switched on, each level has its tab limit, and a level held on grace keeps its limit');
+update loyalty_settings set tier_tab_limits = false;
 
 -- ── F. Who is in the scheme ──────────────────────────────────────────────
 
