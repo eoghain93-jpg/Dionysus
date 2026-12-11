@@ -109,3 +109,72 @@ $$;
 
 revoke execute on function public.set_tab_limit(uuid, numeric) from public, anon;
 grant execute on function public.set_tab_limit(uuid, numeric) to authenticated;
+
+-- ── 3. The guard ─────────────────────────────────────────────────────────
+
+-- A till, a member-app user or an anonymous caller:
+--   * cannot change members.can_unblock_tabs at all. That flag decides who
+--     may unblock tabs and set limits, and until now any till session
+--     could give itself the flag with a plain UPDATE (or create a new
+--     staff member who already had it). It is changed from the SQL editor.
+--   * cannot change members.tab_limit except through set_tab_limit, which
+--     says so with tabs.limit_ok.
+--
+-- "is distinct from", so a row re-sent with both values unchanged (a
+-- member form saving the whole row) is fine. A new member is created with
+-- neither set: the member form sends neither column.
+--
+-- The SQL editor, migrations, cron jobs and edge functions are not API
+-- callers in this sense (actor 'database' or 'service') and are not
+-- restricted.
+create or replace function public.members_guard_tab_limit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, auditlog, extensions
+as $$
+declare
+  v_limit_changed boolean;
+  v_permission_changed boolean;
+begin
+  if TG_OP = 'INSERT' then
+    v_limit_changed := new.tab_limit is not null;
+    v_permission_changed := coalesce(new.can_unblock_tabs, false);
+  else
+    v_limit_changed := new.tab_limit is distinct from old.tab_limit;
+    v_permission_changed := new.can_unblock_tabs is distinct from old.can_unblock_tabs;
+  end if;
+
+  -- Nothing to judge: do not even work out who is calling.
+  if not (v_limit_changed or v_permission_changed) then
+    return new;
+  end if;
+
+  if (auditlog.ctx()).actor in ('till', 'member', 'anon') then
+    if v_permission_changed then
+      raise exception 'Who can unblock tabs and set tab limits cannot be changed from the till'
+        using errcode = 'insufficient_privilege';
+    end if;
+    if coalesce(current_setting('tabs.limit_ok', true), '') <> 'on' then
+      raise exception 'Only Admin or Nikki can set a tab limit'
+        using errcode = 'insufficient_privilege';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+-- Column-specific on UPDATE: it fires only when the statement itself names
+-- tab_limit or can_unblock_tabs, which any direct write of them must.
+--
+-- THE NAME MATTERS. Postgres fires BEFORE triggers of the same kind in
+-- name order, and members_tab_auto_unblock (20261207120000) must fire
+-- last. "members_guard_tab_limit" sorts before it (and before
+-- members_guard_tab_unblock, which is harmless: the two guards look at
+-- different columns). supabase/tests/tab_limit.test.sql asserts the order,
+-- and supabase/tests/tab_auto_block.test.sql that nothing fires after
+-- members_tab_auto_unblock.
+drop trigger if exists members_guard_tab_limit on public.members;
+create trigger members_guard_tab_limit
+  before insert or update of tab_limit, can_unblock_tabs on public.members
+  for each row execute function public.members_guard_tab_limit();
