@@ -5,7 +5,8 @@ import { useTillStore } from '../stores/tillStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useToastStore } from '../hooks/useToast'
 import { saveOrder } from '../lib/orders'
-import { settleTab } from '../lib/members'
+import { findMemberByNumber, settleTab } from '../lib/members'
+import { tabBlockAfterPayment } from '../lib/tabs'
 import { printReceipt, getPrinterIp } from '../lib/starPrinter'
 import { logEvent } from '../lib/audit/log'
 
@@ -20,6 +21,7 @@ vi.mock('../lib/till', () => ({ getTillId: vi.fn(() => 'till-1') }))
 vi.mock('../lib/tabs', () => ({
   fetchTabAges: vi.fn().mockResolvedValue({}),
   isTabBlocked: vi.fn().mockResolvedValue(false),
+  tabBlockAfterPayment: vi.fn().mockResolvedValue(null),
 }))
 vi.mock('../lib/starPrinter', () => ({
   printReceipt: vi.fn(),
@@ -100,6 +102,7 @@ beforeEach(() => {
   saveOrder.mockResolvedValue('online')
   printReceipt.mockResolvedValue(undefined)
   getPrinterIp.mockReturnValue('192.168.1.100')
+  tabBlockAfterPayment.mockResolvedValue(null)
   useToastStore.setState({ toasts: [] })
   consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
 })
@@ -232,6 +235,54 @@ describe('TillPage — blocked tab', () => {
   })
 })
 
+describe('TillPage — a block that lifted somewhere else', () => {
+  const blocked = { id: 'm1', name: 'Alice', membership_number: 'M0001', tab_balance: 0, tab_blocked: true, tab_block_auto: true }
+
+  it('stops refusing the tab once the database says the block has lifted', async () => {
+    findMemberByNumber.mockResolvedValueOnce({ ...blocked, tab_blocked: false, tab_block_auto: false })
+    renderTill({ activeMember: blocked })
+    await waitFor(() => expect(useTillStore.getState().activeMember.tab_blocked).toBe(false))
+    expect(findMemberByNumber).toHaveBeenCalledWith('M0001')
+    expect(useToastStore.getState().toasts.some(
+      t => t.message === "Alice's tab is no longer blocked" && t.type === 'success')).toBe(true)
+  })
+
+  it('leaves a member who is still blocked as they are', async () => {
+    findMemberByNumber.mockResolvedValueOnce({ ...blocked })
+    renderTill({ activeMember: blocked })
+    await waitFor(() => expect(findMemberByNumber).toHaveBeenCalledWith('M0001'))
+    expect(useTillStore.getState().activeMember).toBe(blocked)
+    expect(useToastStore.getState().toasts.some(t => t.message === "Alice's tab is no longer blocked")).toBe(false)
+  })
+
+  it('does not ask about a member whose tab is not blocked', async () => {
+    renderTill({ activeMember: { ...blocked, tab_blocked: false, tab_block_auto: false } })
+    await act(async () => {})
+    expect(findMemberByNumber).not.toHaveBeenCalled()
+  })
+})
+
+describe('TillPage — putting a blocked member on a sale', () => {
+  const messages = () => useToastStore.getState().toasts.map(t => t.message)
+
+  it('says an automatic block lasts until the tab is paid in full', async () => {
+    renderTill({ activeMember: { id: 'm1', name: 'Alice', tab_balance: 0, tab_blocked: true, tab_block_auto: true } })
+    await waitFor(() => expect(messages()).toContain(
+      "Alice's tab is blocked until it is paid in full — cash or card, or settle the tab"))
+    expect(messages()).not.toContain("Alice's tab is blocked — cash or card only")
+  })
+
+  it('words a block set by staff as before', async () => {
+    renderTill({ activeMember: { id: 'm1', name: 'Alice', tab_balance: 0, tab_blocked: true, tab_block_auto: false } })
+    await waitFor(() => expect(messages()).toContain("Alice's tab is blocked — cash or card only"))
+  })
+
+  it('words a block as before when the row has no tab_block_auto (cached before the update)', async () => {
+    renderTill({ activeMember: { id: 'm1', name: 'Alice', tab_balance: 0, tab_blocked: true } })
+    await waitFor(() => expect(messages()).toContain("Alice's tab is blocked — cash or card only"))
+  })
+})
+
 describe('TillPage — one more and settle', () => {
   const alice = { id: 'm1', name: 'Alice', membership_number: 'M0001', tab_balance: 20 }
   const settleAndPay = () =>
@@ -262,6 +313,38 @@ describe('TillPage — one more and settle', () => {
     await settleAndPay()
     await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
     expect(useTillStore.getState().lastSale).toMatchObject({ tabSettled: 20, member: { tab_balance: 12 } })
+  })
+
+  it('says so when the payment lifts an automatic block', async () => {
+    settleTab.mockResolvedValue(0)
+    tabBlockAfterPayment.mockResolvedValue('lifted')
+    const blocked = { ...alice, tab_blocked: true, tab_block_auto: true }
+    renderTill({ activeMember: blocked })
+    await settleAndPay()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(tabBlockAfterPayment).toHaveBeenCalledWith(blocked, 0)
+    expect(useToastStore.getState().toasts.some(t => t.message === 'Tab paid — block lifted' && t.type === 'success')).toBe(true)
+    // The member on the sale is no longer shown as blocked.
+    expect(useTillStore.getState().lastSale.member).toMatchObject({ tab_balance: 0, tab_blocked: false, tab_block_auto: false })
+  })
+
+  it('warns when a tab staff blocked is paid in full and still blocked', async () => {
+    settleTab.mockResolvedValue(0)
+    tabBlockAfterPayment.mockResolvedValue('still_blocked')
+    renderTill({ activeMember: { ...alice, tab_blocked: true, tab_block_auto: false } })
+    await settleAndPay()
+    await waitFor(() => expect(useTillStore.getState().orderItems).toEqual([]))
+    expect(useToastStore.getState().toasts.some(
+      t => t.message === 'Paid in full — tab is still blocked. Admin or Nikki can unblock it.' && t.type === 'error')).toBe(true)
+    expect(useTillStore.getState().lastSale.member).toMatchObject({ tab_blocked: true })
+  })
+
+  it('does not ask about the block when the tab could not be settled', async () => {
+    settleTab.mockRejectedValue(new Error('network down'))
+    renderTill({ activeMember: { ...alice, tab_blocked: true, tab_block_auto: true } })
+    await settleAndPay()
+    expect(globalThis.settleError?.message).toBe('network down')
+    expect(tabBlockAfterPayment).not.toHaveBeenCalled()
   })
 
   it('records nothing and keeps the order when the tab cannot be settled', async () => {

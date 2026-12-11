@@ -1246,14 +1246,17 @@ select t.put('e', t.entry('row', 'update', 'members'));
 select t.ok((t.get('e') ->> 'row_pk') = '5a000000-0000-0000-0000-0000000000f1' and (t.get('e') ->> 'staff_id') = :'kim'
             and (t.get('e') ->> 'staff_trust') = 'pin' and (t.get('e') -> 'changed') ? 'tab_blocked',
   'and the block is recorded with who did it');
--- A protected figure slipped into the same edit is still refused; the unblock itself stands.
+-- Unblocking is NOT an ordinary edit (20261124120000_tab_unblock_admin_only):
+-- a till's plain UPDATE is refused outright, whoever is signed in, and
+-- nothing else slipped into the same edit is applied either.
 begin;
 select t.req('till1', 'PATCH', '/members', :'kim_token');
-update members set tab_blocked = false, tab_blocked_at = null, tab_blocked_by = null, tab_balance = 99
- where id = '5a000000-0000-0000-0000-0000000000f1';
+select t.ok(t.refused($sql$update members set tab_blocked = false, tab_blocked_at = null, tab_blocked_by = null, tab_balance = 99
+   where id = '5a000000-0000-0000-0000-0000000000f1'$sql$),
+  'a till''s plain UPDATE cannot unblock a tab');
 commit;
-select t.ok((select not tab_blocked and tab_balance = 0 from members where id = '5a000000-0000-0000-0000-0000000000f1'),
-  'unblocking with a balance change in the same edit: unblocked, balance untouched');
+select t.ok((select tab_blocked and tab_balance = 0 from members where id = '5a000000-0000-0000-0000-0000000000f1'),
+  'a refused unblock leaves the tab blocked and the balance untouched');
 -- The tab-age lookup is one of the app's own functions and works with the audit triggers in place.
 begin;
 select t.req('till1', 'POST', '/rpc/open_tab_ages', :'kim_token');

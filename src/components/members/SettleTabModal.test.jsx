@@ -4,10 +4,16 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import SettleTabModal from './SettleTabModal'
 
 // ── Mocks ──────────────────────────────────────────────────────────────────────
-const { mockSettleTab, mockPrintReceipt, mockAddToast } = vi.hoisted(() => ({
+const { mockSettleTab, mockPrintReceipt, mockAddToast, mockBlockAfterPayment } = vi.hoisted(() => ({
   mockSettleTab: vi.fn(),
   mockPrintReceipt: vi.fn(),
   mockAddToast: vi.fn(),
+  mockBlockAfterPayment: vi.fn(),
+}))
+
+// lib/tabs talks to the database; the modal only needs this one answer.
+vi.mock('../../lib/tabs', () => ({
+  tabBlockAfterPayment: mockBlockAfterPayment,
 }))
 
 vi.mock('../../lib/members', () => ({
@@ -66,6 +72,7 @@ beforeEach(() => {
   useSessionStore.setState({ activeStaff: { id: 'staff-1', name: 'Sam Staff' } })
   mockSettleTab.mockResolvedValue(undefined)
   mockPrintReceipt.mockResolvedValue(undefined)
+  mockBlockAfterPayment.mockResolvedValue(null)
 })
 
 describe('SettleTabModal — choice step', () => {
@@ -361,5 +368,55 @@ describe('SettleTabModal — audit', () => {
     expect(JSON.parse(screen.getByTestId('cash-modal').dataset.audit)).toEqual({
       tab_payment: true, member_id: 'mem-1',
     })
+  })
+})
+
+describe('SettleTabModal — paying off a blocked tab', () => {
+  const AUTO_BLOCKED = { ...MEMBER, tab_blocked: true, tab_block_auto: true }
+  const STAFF_BLOCKED = { ...MEMBER, tab_blocked: true, tab_block_auto: false }
+
+  it('tells staff when the payment lifted an automatic block', async () => {
+    mockSettleTab.mockResolvedValue(0)
+    mockBlockAfterPayment.mockResolvedValue('lifted')
+    const onSettled = vi.fn()
+    renderModal({ member: AUTO_BLOCKED, onSettled })
+    chooseFull()
+    fireEvent.click(screen.getByRole('button', { name: /settle by card/i }))
+    await waitFor(() => expect(onSettled).toHaveBeenCalledWith(70.7))
+    expect(mockBlockAfterPayment).toHaveBeenCalledWith(AUTO_BLOCKED, 0)
+    expect(mockAddToast).toHaveBeenCalledWith('Tab paid — block lifted', 'success')
+  })
+
+  it('warns that a tab staff blocked is still blocked after it is paid in full', async () => {
+    mockSettleTab.mockResolvedValue(0)
+    mockBlockAfterPayment.mockResolvedValue('still_blocked')
+    const onSettled = vi.fn()
+    renderModal({ member: STAFF_BLOCKED, onSettled })
+    chooseFull()
+    fireEvent.click(screen.getByRole('button', { name: /settle by card/i }))
+    await waitFor(() => expect(onSettled).toHaveBeenCalledWith(70.7))
+    expect(mockAddToast).toHaveBeenCalledWith(
+      'Paid in full — tab is still blocked. Admin or Nikki can unblock it.', 'error')
+  })
+
+  it('passes a part payment\'s new balance on, and says nothing when there is nothing to say', async () => {
+    mockSettleTab.mockResolvedValue(50.7)
+    const onSettled = vi.fn()
+    renderModal({ member: AUTO_BLOCKED, onSettled })
+    choosePartial()
+    fireEvent.change(screen.getByLabelText(/amount handed over/i), { target: { value: '20' } })
+    fireEvent.click(screen.getByRole('button', { name: /settle by card/i }))
+    await waitFor(() => expect(onSettled).toHaveBeenCalledWith(20))
+    expect(mockBlockAfterPayment).toHaveBeenCalledWith(AUTO_BLOCKED, 50.7)
+    expect(mockAddToast).not.toHaveBeenCalled()
+  })
+
+  it('does not ask about the block when the payment failed', async () => {
+    mockSettleTab.mockRejectedValue(new Error('network down'))
+    renderModal({ member: AUTO_BLOCKED })
+    chooseFull()
+    fireEvent.click(screen.getByRole('button', { name: /settle by card/i }))
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('network down'))
+    expect(mockBlockAfterPayment).not.toHaveBeenCalled()
   })
 })

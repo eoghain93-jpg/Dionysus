@@ -5,7 +5,8 @@ import { fetchActivePromotions } from '../lib/promotions'
 import { isBundleEnabled } from '../lib/promos'
 import { newOrderId, saveOrder } from '../lib/orders'
 import { getTillId } from '../lib/till'
-import { fetchTabAges, isTabBlocked } from '../lib/tabs'
+import { fetchTabAges, isTabBlocked, tabBlockAfterPayment } from '../lib/tabs'
+import { TAB_BLOCK_NOTICES } from '../lib/tabBlock'
 import { fetchPopularProductIds, fetchMemberUsual, planUsual } from '../lib/favourites'
 import { SHOT_BUNDLE_QTY, SHOT_BUNDLE_TOTAL, isShotBundleEligible } from '../lib/shotBundle'
 import { findMemberByNumber, settleTab } from '../lib/members'
@@ -122,7 +123,9 @@ export default function TillPage() {
     if (!activeMember) return
     const { addToast } = useToastStore.getState()
     if (activeMember.tab_blocked) {
-      addToast(`${activeMember.name}'s tab is blocked — cash or card only`, 'error')
+      addToast(activeMember.tab_block_auto
+        ? `${activeMember.name}'s tab is blocked until it is paid in full — cash or card, or settle the tab`
+        : `${activeMember.name}'s tab is blocked — cash or card only`, 'error')
     }
     if (!(Number(activeMember.tab_balance) > 0)) return
     let cancelled = false
@@ -141,6 +144,33 @@ export default function TillPage() {
     // Keyed on the id only: the member object is replaced on every lookup.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMemberId])
+
+  // A block can now lift without this till doing it (paid on the Tabs page,
+  // in the members' app, on the other till). The member on the order is a
+  // snapshot, and a cached tab_blocked = true is trusted by the order panel
+  // and by handleCheckout. So whenever a blocked member is on the sale
+  // (just added, brought back from a parked order, or still here when this
+  // page reopens) ask once whether the block still holds. Only ever
+  // un-blocks: a member newly blocked elsewhere is caught by the live
+  // check in handleCheckout, as before.
+  useEffect(() => {
+    const member = useTillStore.getState().activeMember
+    if (!member?.tab_blocked || !member.membership_number || !isOnline) return
+    let cancelled = false
+    findMemberByNumber(member.membership_number)
+      .then(fresh => {
+        if (cancelled || !fresh || fresh.tab_blocked) return
+        // Ignore a late answer for a member who has since been cleared.
+        if (useTillStore.getState().activeMember?.id !== fresh.id) return
+        useTillStore.setState({ activeMember: fresh })
+        useToastStore.getState().addToast(`${fresh.name}'s tab is no longer blocked`, 'success')
+      })
+      .catch(err => console.error('Failed to refresh member:', err))
+    return () => { cancelled = true }
+    // Runs when the member on the sale changes (the id, as above) and when
+    // the till comes back online. The member is read from the store inside,
+    // so there is nothing for the hooks lint rule to object to here.
+  }, [activeMemberId, isOnline])
 
   // Look up what this member usually orders, to offer it in one tap.
   useEffect(() => {
@@ -264,9 +294,23 @@ export default function TillPage() {
     const newBalance = await settleTab(
       member.id, tabAmount, paymentMethod, useSessionStore.getState().activeStaff?.id,
     )
+    // A blocked tab this payment cleared: an automatic block has just
+    // lifted itself; one set by staff has not. Never throws and waits at
+    // most 3 seconds (null = nothing to say), so a dropped connection
+    // cannot stop the round below being rung. Same notices as the Settle
+    // Tab modal.
+    const blockOutcome = await tabBlockAfterPayment(member, newBalance)
+    if (blockOutcome) {
+      const notice = TAB_BLOCK_NOTICES[blockOutcome]
+      useToastStore.getState().addToast(notice.message, notice.type)
+    }
     if (useTillStore.getState().activeMember?.id === member.id) {
       useTillStore.setState({
-        activeMember: { ...member, tab_balance: Number.isFinite(newBalance) ? newBalance : 0 },
+        activeMember: {
+          ...member,
+          tab_balance: Number.isFinite(newBalance) ? newBalance : 0,
+          ...(blockOutcome === 'lifted' ? { tab_blocked: false, tab_block_auto: false } : {}),
+        },
         activeMemberTab: null,
       })
     }

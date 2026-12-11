@@ -13,7 +13,8 @@ function isMissingFunction(error) {
 // the browser's offline cache, so the hash is simply never asked for.
 // A new members column the till should see must be added here.
 export const MEMBER_COLUMNS = 'id, name, membership_number, phone, email, membership_tier, tab_balance, renewal_date, '
-  + 'favourite_drinks, notes, active, created_at, auth_user_id, last_settled_at, tab_blocked, tab_blocked_at, tab_blocked_by'
+  + 'favourite_drinks, notes, active, created_at, auth_user_id, last_settled_at, tab_blocked, tab_blocked_at, tab_blocked_by, '
+  + 'tab_block_auto'
 
 // Postgres / PostgREST's answer when a named column does not exist.
 function isMissingColumn(error) {

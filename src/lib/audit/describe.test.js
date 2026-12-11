@@ -586,6 +586,115 @@ describe('describeEntry — changes to the books (kind: row)', () => {
       expect(title(unblocked)).toBe('Unblocked Mo Member’s tab')
     })
 
+    it('describes the December job blocking a tab automatically', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', actor: 'database', via: 'cron:tab-auto-block-dec-2026', severity: 2,
+        till_id: null, staff_id: null, staff_name: null, staff_trust: 'none',
+        changed: ['tab_block_auto', 'tab_blocked', 'tab_blocked_at'],
+        old: { tab_block_auto: false, tab_blocked: false, tab_blocked_at: null },
+        new: { tab_block_auto: true, tab_blocked: true, tab_blocked_at: '2026-12-10T06:10:00.000Z' },
+        detail: { flags: ['outside_the_till'] },
+      })
+      const d = describeEntry(entry, { names })
+      expect(d.title).toBe('Mo Member’s tab was blocked automatically')
+      expect(d.lines).toEqual([
+        'The till refuses to put more drinks on this tab (cash or card only). The block lifts by itself when the tab is paid in full',
+      ])
+      expect(d.category).toBe('tabs')
+      expect(describeWho(entry, { names }).name).toBe('Automatic job')
+    })
+
+    it('describes an automatic block lifting itself when the tab is paid', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'POST /rpc/settle_tab',
+        changed: ['last_settled_at', 'tab_auto_unblocked_at', 'tab_balance', 'tab_block_auto', 'tab_blocked', 'tab_blocked_at'],
+        old: {
+          last_settled_at: null, tab_auto_unblocked_at: null, tab_balance: 12.5,
+          tab_block_auto: true, tab_blocked: true, tab_blocked_at: '2026-12-10T06:10:00.000Z',
+        },
+        new: {
+          last_settled_at: '2026-12-11T19:30:00.000Z', tab_auto_unblocked_at: '2026-12-11T19:30:00.000Z', tab_balance: 0,
+          tab_block_auto: false, tab_blocked: false, tab_blocked_at: null,
+        },
+      })
+      const d = describeEntry(entry, { names })
+      expect(d.title).toBe('Mo Member’s tab unblocked itself — paid in full')
+      expect(d.lines).toEqual([
+        'Tab from £12.50 to £0.00',
+        'It had been blocked automatically; drinks can go on this tab again',
+      ])
+      expect(d.category).toBe('tabs')
+    })
+
+    it('does not call an adjustment to zero a payment', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'POST /rpc/adjust_tab_balance',
+        changed: ['tab_auto_unblocked_at', 'tab_balance', 'tab_block_auto', 'tab_blocked', 'tab_blocked_at'],
+        old: { tab_auto_unblocked_at: null, tab_balance: 5, tab_block_auto: true, tab_blocked: true, tab_blocked_at: '2026-12-10T06:10:00.000Z' },
+        new: { tab_auto_unblocked_at: '2026-12-11T19:30:00.000Z', tab_balance: 0, tab_block_auto: false, tab_blocked: false, tab_blocked_at: null },
+      })
+      const d = describeEntry(entry, { names })
+      expect(d.title).toBe('Mo Member’s tab unblocked itself — brought to £0 without a payment')
+      expect(d.lines).toEqual([
+        'Tab from £5.00 to £0.00',
+        'It had been blocked automatically. The balance was adjusted or a drink was removed, not paid; drinks can go on this tab again',
+      ])
+      expect(d.category).toBe('tabs')
+    })
+
+    it('counts a card payment from the members’ app as paid in full', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', actor: 'service', via: 'POST /rpc/record_tab_payment',
+        till_id: null, staff_id: null, staff_name: null, staff_trust: 'none',
+        changed: ['last_settled_at', 'tab_auto_unblocked_at', 'tab_balance', 'tab_block_auto', 'tab_blocked', 'tab_blocked_at'],
+        old: {
+          last_settled_at: null, tab_auto_unblocked_at: null, tab_balance: 6,
+          tab_block_auto: true, tab_blocked: true, tab_blocked_at: '2026-12-10T06:10:00.000Z',
+        },
+        new: {
+          last_settled_at: '2026-12-11T19:30:00.000Z', tab_auto_unblocked_at: '2026-12-11T19:30:00.000Z', tab_balance: 0,
+          tab_block_auto: false, tab_blocked: false, tab_blocked_at: null,
+        },
+      })
+      expect(title(entry)).toBe('Mo Member’s tab unblocked itself — paid in full')
+    })
+
+    it('describes Admin or Nikki lifting an automatic block early as an ordinary unblock', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'POST /rpc/unblock_tab',
+        changed: ['tab_block_auto', 'tab_blocked', 'tab_blocked_at'],
+        old: { tab_block_auto: true, tab_blocked: true, tab_blocked_at: '2026-12-10T06:10:00.000Z' },
+        new: { tab_block_auto: false, tab_blocked: false, tab_blocked_at: null },
+      })
+      expect(title(entry)).toBe('Unblocked Mo Member’s tab')
+    })
+
+    it('says why when undoing a payment puts an automatic block back', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'POST /rpc/undo_tab_settlement',
+        changed: ['tab_auto_unblocked_at', 'tab_block_auto', 'tab_blocked', 'tab_blocked_at'],
+        old: { tab_auto_unblocked_at: '2026-12-11T19:30:00.000Z', tab_block_auto: false, tab_blocked: false, tab_blocked_at: null },
+        new: { tab_auto_unblocked_at: null, tab_block_auto: true, tab_blocked: true, tab_blocked_at: '2026-12-11T19:40:00.000Z' },
+      })
+      const d = describeEntry(entry, { names })
+      expect(d.title).toBe('Mo Member’s tab was blocked automatically')
+      expect(d.lines[0]).toBe('Put back because the payment that had cleared it was undone')
+    })
+
+    it('still describes a block set by staff as before', () => {
+      const entry = row('members', 'update', {
+        pk: MO, subject: 'Mo Member', via: 'PATCH /members', changed: ['tab_blocked', 'tab_blocked_at', 'tab_blocked_by'],
+        old: { tab_blocked: false, tab_blocked_at: null, tab_blocked_by: null },
+        new: { tab_blocked: true, tab_blocked_at: '2026-12-01T20:02:00.000Z', tab_blocked_by: SAM },
+      })
+      expect(title(entry)).toBe('Blocked Mo Member’s tab')
+    })
+
+    it('has plain labels for the automatic-block columns', () => {
+      expect(fieldLabel('tab_block_auto')).toBe('automatic tab block')
+      expect(fieldLabel('tab_auto_unblocked_at')).toBe('time the tab unblocked itself')
+    })
+
     it('marks a balance moved by hand rather than by a sale or a payment', () => {
       const entry = row('members', 'update', {
         pk: MO, subject: 'Mo Member', via: 'POST /rpc/adjust_tab_balance', severity: 1, changed: ['tab_balance'],

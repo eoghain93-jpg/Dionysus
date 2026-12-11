@@ -42,9 +42,17 @@ export default function MyTabPage() {
 
       <div className="bg-slate-800 rounded-3xl p-8 w-full max-w-sm text-center">
         <div className="text-slate-400 text-sm mb-2">Outstanding Tab</div>
-        <div className={`text-5xl font-bold mb-8 ${hasBalance ? 'text-amber-400' : 'text-green-400'}`}>
+        <div className={`text-5xl font-bold ${member.tab_blocked ? 'mb-4' : 'mb-8'} ${hasBalance ? 'text-amber-400' : 'text-green-400'}`}>
           £{balance.toFixed(2)}
         </div>
+
+        {member.tab_blocked && (
+          <p role="status" className="text-red-300 text-sm font-semibold mb-6">
+            {member.tab_block_auto
+              ? 'Your tab is blocked until it is paid in full. It unblocks by itself as soon as you pay.'
+              : 'Your tab is blocked. Please speak to a member of staff at the bar.'}
+          </p>
+        )}
 
         {hasBalance ? (
           <>
@@ -58,7 +66,7 @@ export default function MyTabPage() {
             {error && <p className="text-red-400 text-sm mt-3">{error}</p>}
           </>
         ) : (
-          <p className="text-slate-400 text-sm">Your tab is all clear!</p>
+          !member.tab_blocked && <p className="text-slate-400 text-sm">Your tab is all clear!</p>
         )}
       </div>
     </div>

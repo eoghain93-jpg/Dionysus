@@ -12,6 +12,33 @@ import { logEvent } from '../lib/audit/log'
 import { useToastStore } from '../hooks/useToast'
 import { useCanUnblockTabs } from '../hooks/useCanUnblockTabs'
 import BlurredAmount from '../components/ui/BlurredAmount'
+import { autoBlockLabel } from '../lib/tabBlock'
+
+const owes = m => Number(m.tab_balance) > 0
+
+// A row stays on the page while money is owed OR the tab is blocked: a tab
+// staff blocked by hand and since paid off waits here for Admin or Nikki.
+const stillListed = m => owes(m) || !!m.tab_blocked
+
+// The row after its balance changed.
+// - The sums behind `amount` are float subtractions (8.30 - 4.10 - 4.20 is
+//   8.9e-16, not 0), while the database holds exact pence; round to pence so
+//   a tab that is paid off here is paid off there too.
+// - An automatic block lifts itself in the database the moment the balance
+//   reaches zero (members_tab_auto_unblock), so the row is shown the same way.
+// - A tab owing nothing is not overdue. A row that stays listed because
+//   staff blocked it must not keep its "no payment for N days" from before.
+function withBalance(m, amount) {
+  const balance = Math.max(0, Math.round(amount * 100)) / 100
+  const paid = balance <= 0
+  const lifted = paid && m.tab_blocked && m.tab_block_auto
+  return {
+    ...m,
+    tab_balance: balance,
+    ...(paid ? { overdue: false, days: null, unpaid_since: null } : {}),
+    ...(lifted ? { tab_blocked: false, tab_block_auto: false } : {}),
+  }
+}
 
 export default function TabsPage() {
   const [tabs, setTabs] = useState([])
@@ -69,22 +96,17 @@ export default function TabsPage() {
   function handleSettled(memberId, amountPaid) {
     setSettlingMember(null)
     // A settle can be partial, so decrement rather than assume the tab is
-    // cleared; only drop the row once the balance reaches zero (same
-    // pattern as handleAdjusted).
+    // cleared. A cleared tab leaves the list unless it is still blocked.
     setTabs(prev => prev.map(m =>
-      m.id === memberId
-        ? { ...m, tab_balance: Math.max(0, Number(m.tab_balance) - amountPaid) }
-        : m
-    ).filter(m => Number(m.tab_balance) > 0))
+      m.id === memberId ? withBalance(m, Math.max(0, Number(m.tab_balance) - amountPaid)) : m
+    ).filter(stillListed))
   }
 
   function handleAdjusted(member, delta) {
     setAdjustingMember(null)
     setTabs(prev => prev.map(m =>
-      m.id === member.id
-        ? { ...m, tab_balance: Math.max(0, Number(m.tab_balance) + delta) }
-        : m
-    ).filter(m => Number(m.tab_balance) > 0))
+      m.id === member.id ? withBalance(m, Math.max(0, Number(m.tab_balance) + delta)) : m
+    ).filter(stillListed))
   }
 
   async function handleRemoveOrder(order, member) {
@@ -96,10 +118,8 @@ export default function TabsPage() {
         [member.id]: prev[member.id].filter(o => o.id !== order.id),
       }))
       setTabs(prev => prev.map(m =>
-        m.id === member.id
-          ? { ...m, tab_balance: Math.max(0, Number(m.tab_balance) - order.total_amount) }
-          : m
-      ).filter(m => Number(m.tab_balance) > 0))
+        m.id === member.id ? withBalance(m, Math.max(0, Number(m.tab_balance) - order.total_amount)) : m
+      ).filter(stillListed))
       // The rows show an order voided and a tab reduced; this ties them to
       // one tap of "Remove" and names whose tab it came off.
       logEvent('tab.order_removed', {
@@ -123,7 +143,11 @@ export default function TabsPage() {
     setBlockingId(member.id)
     try {
       await setTabBlocked(member.id, blocked, activeStaff?.id)
-      setTabs(prev => prev.map(m => m.id === member.id ? { ...m, tab_blocked: blocked } : m))
+      // A block set or lifted here is never automatic. A paid-off tab
+      // leaves the list once it is unblocked.
+      setTabs(prev => prev
+        .map(m => m.id === member.id ? { ...m, tab_blocked: blocked, tab_block_auto: false } : m)
+        .filter(stillListed))
       useToastStore.getState().addToast(
         blocked
           ? `${member.name} can't put drinks on their tab until it's unblocked`
@@ -144,10 +168,12 @@ export default function TabsPage() {
   async function handlePrint() {
     setPrinting(true)
     try {
-      await printTabsList(tabs)
+      // Paid-off blocked tabs are on screen for Admin or Nikki, not on the list of debts.
+      const owing = tabs.filter(owes)
+      await printTabsList(owing)
       // Every member's debt on paper. (No printer IP = nothing was printed.)
       if (getPrinterIp()) {
-        logEvent('tab.summary_printed', { tabs: tabs.length, total: Number(total.toFixed(2)) })
+        logEvent('tab.summary_printed', { tabs: owing.length, total: Number(total.toFixed(2)) })
       }
     } catch (err) {
       console.error('Print failed:', err)
@@ -297,7 +323,7 @@ export default function TabsPage() {
                             {member.tab_blocked && (
                               <span className="ui-tag ui-tag-bad">
                                 <Lock size={14} aria-hidden="true" />
-                                Tab blocked
+                                {autoBlockLabel(member) ?? (owes(member) ? 'Tab blocked' : 'Blocked — paid in full')}
                               </span>
                             )}
                           </div>
@@ -314,13 +340,15 @@ export default function TabsPage() {
                           £{Number(member.tab_balance).toFixed(2)}
                         </BlurredAmount>
                       </span>
-                      <button
-                        onClick={() => setSettlingMember(member)}
-                        aria-label={`Settle tab for ${member.name}`}
-                        className="ui-btn ui-btn-pay ui-btn-lg shrink-0 min-w-[120px]"
-                      >
-                        Settle
-                      </button>
+                      {owes(member) && (
+                        <button
+                          onClick={() => setSettlingMember(member)}
+                          aria-label={`Settle tab for ${member.name}`}
+                          className="ui-btn ui-btn-pay ui-btn-lg shrink-0 min-w-[120px]"
+                        >
+                          Settle
+                        </button>
+                      )}
                     </div>
                   </div>
 

@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useId } from 'react'
 import { X, CreditCard, Banknote, ChevronRight } from '../../lib/icons'
 import { settleTab } from '../../lib/members'
+import { tabBlockAfterPayment } from '../../lib/tabs'
+import { TAB_BLOCK_NOTICES } from '../../lib/tabBlock'
 import { printReceipt } from '../../lib/starPrinter'
 import { useToastStore } from '../../hooks/useToast'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -113,13 +115,25 @@ export default function SettleTabModal({ member, onClose, onSettled }) {
   async function doSettle(val, paymentMethod) {
     setSettling(true)
     setError(null)
+    let newBalance
     try {
-      await settleTab(member.id, val, paymentMethod, useSessionStore.getState().activeStaff?.id)
+      newBalance = await settleTab(member.id, val, paymentMethod, useSessionStore.getState().activeStaff?.id)
     } catch (err) {
       setError(err.message ?? 'Failed to settle tab. Please try again.')
       setSettling(false)
       setCashAmount(null)
       return
+    }
+
+    // A blocked tab this payment cleared: an automatic block has just
+    // lifted itself; one set by staff has not, and the customer who has
+    // just paid needs telling. Never throws and waits at most 3 seconds
+    // (null = nothing to say), so it cannot hold up the receipt and the
+    // cash drawer below.
+    const blockOutcome = await tabBlockAfterPayment(member, newBalance)
+    if (blockOutcome) {
+      const notice = TAB_BLOCK_NOTICES[blockOutcome]
+      useToastStore.getState().addToast(notice.message, notice.type)
     }
 
     // Print + drawer kick mirror the till checkout flow (TillPage handleCheckout).
