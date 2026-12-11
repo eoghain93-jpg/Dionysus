@@ -178,3 +178,56 @@ drop trigger if exists members_guard_tab_limit on public.members;
 create trigger members_guard_tab_limit
   before insert or update of tab_limit, can_unblock_tabs on public.members
   for each row execute function public.members_guard_tab_limit();
+
+-- ── 4. unblock_tab: a PIN-verified session ───────────────────────────────
+
+-- As 20261124120000 (its only earlier definition), plus: for a till, the
+-- session must be one whose PIN this database checked (staff_trust =
+-- 'pin'). A 'claimed' session is the till's word that someone signed in,
+-- and unblocking is a decision only Admin and Nikki may make, so the
+-- till's word is not enough.
+--
+-- What this changes in practice is narrow. A till with no recognised
+-- session at all (nobody signed in, "carry on without checking the PIN"
+-- after a lock, a session older than auditlog.settings.session_max_hours)
+-- was already refused: there is no staff_id to look up. The one caller
+-- newly refused is Admin or Nikki on a 'claimed' session, which
+-- staff_session_claim only opens when this database cannot read their PIN
+-- hash. Setting their PIN again writes one it can read.
+--
+-- The refusal keeps its SQLSTATE (42501) and its wording: the till shows
+-- "Only Admin or Nikki can unblock a tab — if that is you, sign out and
+-- sign in again with your PIN" for that code (MemberProfile.jsx,
+-- TabsPage.jsx).
+--
+-- No separate "has a PIN" test here: a 'pin' session is only ever created
+-- by staff_sign_in after checking a PIN that exists.
+create or replace function public.unblock_tab(p_member_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, auditlog, extensions
+as $$
+declare
+  c auditlog.context := auditlog.ctx();
+begin
+  if c.actor in ('member', 'anon') then
+    raise exception 'permission denied' using errcode = 'insufficient_privilege';
+  end if;
+  if c.actor = 'till' and not (
+       coalesce(c.staff_trust, 'none') = 'pin'
+       and exists (select 1 from members where id = c.staff_id and can_unblock_tabs)) then
+    raise exception 'Only Admin or Nikki can unblock a tab'
+      using errcode = 'insufficient_privilege';
+  end if;
+
+  perform set_config('tabs.unblock_ok', 'on', true);
+  update members
+     set tab_blocked = false, tab_blocked_at = null, tab_blocked_by = null
+   where id = p_member_id;
+  perform set_config('tabs.unblock_ok', '', true);
+end;
+$$;
+
+revoke execute on function public.unblock_tab(uuid) from public, anon;
+grant execute on function public.unblock_tab(uuid) to authenticated;
