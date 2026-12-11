@@ -286,3 +286,122 @@ drop trigger if exists members_tab_auto_unblock on members;
 create trigger members_tab_auto_unblock
   before update on members
   for each row execute function members_tab_auto_unblock();
+
+-- ── 5. Undo puts an automatic block back ─────────────────────────────────
+
+-- As 20261021190000, plus: if the payment being undone is the one that
+-- lifted an automatic block, the block goes back. Otherwise "settle, then
+-- undo" would be a way round the block.
+--
+-- "Is the one that lifted it": the lift happened at or after this payment
+-- (tab_auto_unblocked_at >= the payment's created_at; both are the same
+-- now() when settle_tab did both in one transaction). Only the member's
+-- LATEST payment can be undone, so nothing later can have re-lifted it.
+-- A tab that staff have since blocked by hand is left as they set it.
+--
+-- tab_blocked_at becomes the time of the undo: the original time was
+-- cleared when the block lifted.
+create or replace function undo_tab_settlement(
+  p_order_id uuid,
+  p_staff_id uuid
+)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order orders%rowtype;
+  v_trading_date date;
+  v_new_balance numeric;
+  v_blocked boolean;
+  v_auto_unblocked_at timestamptz;
+begin
+  if auth.uid() is not null and not is_till_device(auth.uid()) then
+    raise exception 'permission denied: till devices only';
+  end if;
+
+  -- Lock the order row so a double-tap can't undo it twice
+  select * into v_order
+    from orders
+    where id = p_order_id and status = 'paid'
+    for update;
+
+  if not found then
+    raise exception 'payment not found or already undone';
+  end if;
+
+  if not v_order.is_tab_settlement or v_order.member_id is null then
+    raise exception 'this sale is not a tab payment';
+  end if;
+
+  -- Trading day: 06:00–06:00 UTC, matching src/lib/tradingDay.js
+  v_trading_date := ((v_order.created_at at time zone 'UTC') - interval '6 hours')::date;
+
+  if v_trading_date <> ((now() at time zone 'UTC') - interval '6 hours')::date then
+    raise exception 'only today''s tab payments can be undone — ask the manager';
+  end if;
+
+  if exists (select 1 from z_reports where report_date = v_trading_date) then
+    raise exception 'today has already been closed — ask the manager';
+  end if;
+
+  -- Lock the member, and read the block state under that lock.
+  select tab_blocked, tab_auto_unblocked_at
+    into v_blocked, v_auto_unblocked_at
+    from members
+    where id = v_order.member_id
+    for update;
+
+  if exists (
+    select 1 from orders
+    where member_id = v_order.member_id
+      and is_tab_settlement
+      and status = 'paid'
+      and created_at > v_order.created_at
+  ) then
+    raise exception 'there is a later payment on this tab — undo that one first';
+  end if;
+
+  update orders set status = 'voided' where id = p_order_id;
+
+  update members
+    set tab_balance = coalesce(tab_balance, 0) + v_order.total_amount,
+        last_settled_at = v_order.prev_last_settled_at
+    where id = v_order.member_id
+    returning tab_balance into v_new_balance;
+
+  if not v_blocked
+     and v_auto_unblocked_at is not null
+     and v_auto_unblocked_at >= v_order.created_at
+     and v_new_balance > 0 then
+    -- members_guard_tab_unblock lets only the system write tab_block_auto
+    -- and tab_auto_unblocked_at; this function is the system.
+    perform set_config('tabs.auto_block_ok', 'on', true);
+    update members
+      set tab_blocked = true,
+          tab_blocked_at = now(),
+          tab_blocked_by = null,
+          tab_block_auto = true,
+          tab_auto_unblocked_at = null
+      where id = v_order.member_id;
+    perform set_config('tabs.auto_block_ok', '', true);
+  end if;
+
+  insert into tab_adjustments (member_id, amount, reason, staff_id)
+  values (
+    v_order.member_id,
+    v_order.total_amount,
+    format('Undid %s tab payment of £%s taken at %s',
+           v_order.payment_method,
+           to_char(v_order.total_amount, 'FM999990.00'),
+           to_char(v_order.created_at at time zone 'Europe/London', 'HH24:MI')),
+    p_staff_id
+  );
+
+  return v_new_balance;
+end;
+$$;
+
+revoke execute on function undo_tab_settlement(uuid, uuid) from public, anon;
+grant execute on function undo_tab_settlement(uuid, uuid) to authenticated;
