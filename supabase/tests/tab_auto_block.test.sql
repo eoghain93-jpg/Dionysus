@@ -75,7 +75,13 @@ insert into members (id, name, membership_number, tab_balance) values
   ('7ab10000-0000-0000-0000-000000000007', 'Unblocked Early By Nikki', 'T-AB-07', 4.00),
   ('7ab10000-0000-0000-0000-000000000008', 'Till Tries It On', 'T-AB-08', 7.00),
   ('7ab10000-0000-0000-0000-000000000009', 'Statement Lists The Flag', 'T-AB-09', 3.00),
-  ('7ab10000-0000-0000-0000-00000000000a', 'Adjusted To Zero', 'T-AB-10', 5.00);
+  ('7ab10000-0000-0000-0000-00000000000a', 'Adjusted To Zero', 'T-AB-10', 5.00),
+  ('7ab10000-0000-0000-0000-000000000021', 'Blocked Again From A Stale Screen', 'T-AB-41', 7.50),
+  ('7ab10000-0000-0000-0000-000000000022', 'Lifted Earlier, Settled Later, Undone', 'T-AB-42', 6.00),
+  ('7ab10000-0000-0000-0000-000000000023', 'Blocked By Hand After The Lift', 'T-AB-43', 6.00),
+  ('7ab10000-0000-0000-0000-000000000024', 'Only Drink Removed', 'T-AB-44', 5.40),
+  ('7ab10000-0000-0000-0000-000000000025', 'Blocked By Staff, Adjusted To Zero', 'T-AB-45', 5.00),
+  ('7ab10000-0000-0000-0000-000000000026', 'Blocked By Hand At The Till', 'T-AB-46', 0);
 
 -- Who the block may and may not catch. Nikki's rule: all tabs had to be
 -- settled by end of play on Thursday 10 December 2026. End of play is the
@@ -104,9 +110,14 @@ insert into members (id, name, membership_number, tab_balance, last_settled_at) 
   ('7ab10000-0000-0000-0000-00000000001d', 'Old Tab Paid On The 11th, Payment Undone', 'T-AB-33', 9.00, null),
   -- The 10th itself is inside the deadline: a drink bought that evening
   -- had to be settled by end of play like any other.
-  ('7ab10000-0000-0000-0000-00000000001f', 'Drink On The Evening Of The 10th', 'T-AB-35', 5.40, null);
+  ('7ab10000-0000-0000-0000-00000000001f', 'Drink On The Evening Of The 10th', 'T-AB-35', 5.40, null),
+  -- A sale that sat in a till's offline queue: bought before the cut-off,
+  -- but it only reached the database after it. Nikki's rule is about when
+  -- the drink was bought.
+  ('7ab10000-0000-0000-0000-00000000001e', 'Rung Before The Cut-off, Reached The Database After', 'T-AB-34', 5.40, null);
 
 -- recorded_at is given on every row (it defaults to the database clock).
+-- Only ...1e's differs from when the drink was rung.
 insert into orders (member_id, payment_method, total_amount, status, is_tab_settlement, created_at, recorded_at) values
   -- ...11: the first drink of the 11th's trading day, on the stroke of 06:00, and one that evening
   ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-11 06:00:00+00', '2026-12-11 06:00:00+00'),
@@ -142,7 +153,11 @@ insert into orders (member_id, payment_method, total_amount, status, is_tab_sett
   ('7ab10000-0000-0000-0000-00000000001d', 'tab', 9.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
   ('7ab10000-0000-0000-0000-00000000001d', 'cash', 9.00, 'voided', true, '2026-12-11 19:00:00+00', '2026-12-11 19:00:00+00'),
   -- ...1f: one drink on the evening of the 10th
-  ('7ab10000-0000-0000-0000-00000000001f', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00');
+  ('7ab10000-0000-0000-0000-00000000001f', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...1e: rung at 22:00 on the 10th, replayed from the till's queue at 09:00 on the 11th
+  ('7ab10000-0000-0000-0000-00000000001e', 'tab', 5.40, 'paid', false, '2026-12-10 22:00:00+00', '2026-12-11 09:00:00+00'),
+  -- ...24: one drink on the 9th (taken off the tab in section B)
+  ('7ab10000-0000-0000-0000-000000000024', 'tab', 5.40, 'paid', false, '2026-12-09 21:00:00+00', '2026-12-09 21:00:00+00');
 
 insert into tab_payments (member_id, amount, stripe_payment_intent_id, created_at) values
   ('7ab10000-0000-0000-0000-000000000014', 6.00, 'pi_test_tab_auto_block_part', '2026-12-11 12:00:00+00'),
@@ -161,7 +176,7 @@ insert into tab_adjustments (member_id, amount, reason, staff_id, created_at) va
 update members
    set tab_blocked = true, tab_blocked_at = now() - interval '3 days',
        tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
- where id = '7ab10000-0000-0000-0000-000000000003';
+ where id in ('7ab10000-0000-0000-0000-000000000003', '7ab10000-0000-0000-0000-000000000025');
 
 insert into auditlog.staff_sessions (staff_id, device, till_id, token_hash, trust) values
   ('7ab10000-0000-0000-0000-0000000000e2', '7ab10000-0000-0000-0000-0000000000d1', 'till-9',
@@ -299,6 +314,8 @@ select pg_temp.ok((select tab_blocked and tab_block_auto from members where id =
   'an old tab whose payment on the 11th was undone is old debt again: the amount put back is not a new drink');
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001f'),
   'a drink bought on the evening of the 10th and not paid by end of play is old debt');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001e'),
+  'a drink rung before the cut-off that only reached the database after it is old debt: it counts from when it was bought');
 -- ...a tab run up only since the cut-off is not.
 select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_blocked_at is null
                      from members where id = '7ab10000-0000-0000-0000-000000000011'),
@@ -387,6 +404,37 @@ select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_balance = 0
                      from members where id = '7ab10000-0000-0000-0000-000000000003'),
   'paying off a tab staff blocked leaves it blocked');
 
+-- Block pressed at a till whose screen still showed the member unblocked
+-- (the exact UPDATE setTabBlocked in src/lib/tabs.js sends). The row was
+-- already blocked automatically; a member of staff has now put their name
+-- to the block, so it is theirs: a hand block, which payment does not lift.
+select pg_temp.caller('till', 'PATCH', '/members', 'tok-kim');
+update members
+   set tab_blocked = true, tab_blocked_at = now(), tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+ where id = '7ab10000-0000-0000-0000-000000000021';
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto
+                          and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2' and tab_balance = 7.50
+                     from members where id = '7ab10000-0000-0000-0000-000000000021'),
+  'a member of staff blocking an automatically blocked tab makes it a hand block');
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000021', 7.50, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_balance = 0 and tab_auto_unblocked_at is null
+                          and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+                     from members where id = '7ab10000-0000-0000-0000-000000000021'),
+  'and paying it off then leaves it blocked, for Admin or Nikki to lift');
+
+-- The same button on a member who is not blocked at all.
+select pg_temp.caller('till', 'PATCH', '/members', 'tok-kim');
+update members
+   set tab_blocked = true, tab_blocked_at = now(), tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+ where id = '7ab10000-0000-0000-0000-000000000026';
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+                     from members where id = '7ab10000-0000-0000-0000-000000000026'),
+  'a till blocking a tab by hand makes a hand block, not an automatic one');
+
 -- A card payment from the member app (the Stripe webhook, service side).
 select record_tab_payment('7ab10000-0000-0000-0000-000000000005', 6.00, 'pi_test_tab_auto_block');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_auto_unblocked_at is not null
@@ -400,6 +448,34 @@ select pg_temp.caller('database');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto
                      from members where id = '7ab10000-0000-0000-0000-00000000000a'),
   'adjusting an automatically blocked tab to zero lifts the block');
+
+-- ...but not a block set by staff.
+select pg_temp.caller('till', 'POST', '/rpc/adjust_tab_balance', 'tok-kim');
+select adjust_tab_balance('7ab10000-0000-0000-0000-000000000025', -5.00);
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_balance = 0 and tab_auto_unblocked_at is null
+                          and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+                     from members where id = '7ab10000-0000-0000-0000-000000000025'),
+  'adjusting a tab staff blocked to zero leaves it blocked');
+
+-- Taking the only drink off an automatically blocked tab, the way the
+-- Tabs page does it (voidTabOrder in src/lib/tabs.js): the order is marked
+-- voided, then the balance is brought down by its total.
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 5.40
+                     from members where id = '7ab10000-0000-0000-0000-000000000024'),
+  'setup: the tab with one old drink is automatically blocked');
+select pg_temp.caller('till', 'PATCH', '/orders', 'tok-kim');
+update orders set status = 'voided'
+ where member_id = '7ab10000-0000-0000-0000-000000000024' and payment_method = 'tab';
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000024'),
+  'marking the drink voided does not by itself lift the block');
+select pg_temp.caller('till', 'POST', '/rpc/adjust_tab_balance', 'tok-kim');
+select adjust_tab_balance('7ab10000-0000-0000-0000-000000000024', -5.40);
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_balance = 0 and tab_auto_unblocked_at is not null
+                     from members where id = '7ab10000-0000-0000-0000-000000000024'),
+  'removing the last drink from an automatically blocked tab lifts the block');
 
 -- A till talking to the table directly gets nowhere.
 select pg_temp.caller('till', 'PATCH', '/members', 'tok-kim');
@@ -488,6 +564,56 @@ select pg_temp.ok((select tab_blocked and tab_block_auto and tab_blocked_at is n
                           and tab_auto_unblocked_at is null and tab_balance = 9.00
                      from members where id = '7ab10000-0000-0000-0000-000000000006'),
   'undoing the payment that lifted an automatic block puts the block back');
+
+-- Undo puts a block back ONLY when the payment undone is the one that
+-- lifted it. Here the block lifted an hour ago on one payment; the member
+-- has since run up a new tab, settled it and had THAT payment undone.
+-- (Everything in this file happens at one now(), so the first payment and
+-- its lift are moved an hour back, as the database.)
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000022', 6.00, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and tab_auto_unblocked_at is not null
+                     from members where id = '7ab10000-0000-0000-0000-000000000022'),
+  'setup: the first payment lifted the block');
+update orders set created_at = now() - interval '1 hour'
+ where member_id = '7ab10000-0000-0000-0000-000000000022' and is_tab_settlement;
+update members set tab_auto_unblocked_at = now() - interval '1 hour', tab_balance = 5.40
+ where id = '7ab10000-0000-0000-0000-000000000022';
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000022', 5.40, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select id as later_order from orders
+ where member_id = '7ab10000-0000-0000-0000-000000000022' and is_tab_settlement and status = 'paid'
+ order by created_at desc limit 1 \gset
+select pg_temp.caller('till', 'POST', '/rpc/undo_tab_settlement', 'tok-kim');
+select undo_tab_settlement(:'later_order', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_balance = 5.40
+                     from members where id = '7ab10000-0000-0000-0000-000000000022'),
+  'undoing a later payment, not the one that lifted the block, does not put the block back');
+
+-- The payment lifted the block, then staff blocked the tab by hand, then
+-- the payment is undone: the block is theirs and stays theirs.
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000023', 6.00, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('till', 'PATCH', '/members', 'tok-kim');
+update members
+   set tab_blocked = true, tab_blocked_at = now(), tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+ where id = '7ab10000-0000-0000-0000-000000000023';
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_auto_unblocked_at is not null and tab_balance = 0
+                     from members where id = '7ab10000-0000-0000-0000-000000000023'),
+  'setup: lifted by the payment, then blocked by hand');
+select id as handblock_order from orders
+ where member_id = '7ab10000-0000-0000-0000-000000000023' and is_tab_settlement and status = 'paid' \gset
+select pg_temp.caller('till', 'POST', '/rpc/undo_tab_settlement', 'tok-kim');
+select undo_tab_settlement(:'handblock_order', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_balance = 6.00
+                          and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+                     from members where id = '7ab10000-0000-0000-0000-000000000023'),
+  'undo does not turn a hand block set after the lift into an automatic one');
 
 -- Undoing a payment on a tab staff blocked leaves it as staff left it.
 select id as manual_order from orders
