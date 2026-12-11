@@ -1,15 +1,14 @@
--- One-off block of tabs unpaid since before 10 December 2026, run the
--- first morning after go-live, and automatic blocks that lift themselves.
+-- One-off block of tabs not settled by end of play on Thursday 10 December
+-- 2026, and automatic blocks that lift themselves.
 --
--- Asked for by Nikki: tabs still unpaid after the 10th are switched to
--- blocked. That is debt for drinks up to the end of the 9th's trading day
--- (a trading day ends at 06:00). This went live after the 10th, so the job
--- runs the first morning it can and blocks only tabs that have been owing
--- since before 06:00 UTC on 10 December: a tab made up only of drinks
--- bought from the 10th onward is left alone. A tab blocked that way
--- unblocks itself as soon as it is paid in full. A block a member of staff
--- sets by hand is unchanged: it stays until Admin or Nikki lifts it, even
--- after payment.
+-- Nikki's rule: all tabs had to be settled by end of play on the 10th. End
+-- of play is the end of the 10th's trading day (a trading day ends at
+-- 06:00), so the cut-off is 06:00 UTC on 11 December. Tabs still carrying
+-- debt from before that instant are switched to blocked: a tab made up
+-- only of drinks bought at or after it is left alone. A tab blocked that
+-- way unblocks itself as soon as it is paid in full. A block a member of
+-- staff sets by hand is unchanged: it stays until Admin or Nikki lifts it,
+-- even after payment.
 --
 --   1. members.tab_block_auto / tab_auto_unblocked_at
 --   2. auto_block_outstanding_tabs() and the one-shot pg_cron job
@@ -136,8 +135,8 @@ revoke execute on function auto_block_outstanding_tabs(timestamptz) from public,
 --     block is recorded as made by "Automatic job", not by "someone working
 --     directly in the database". Must be set before anything in this
 --     transaction asks who is calling.
---   * blocks only tabs owing since before 06:00 UTC on 10 December 2026,
---     the end of the 9th's trading day: those that owe more than has gone
+--   * blocks only tabs owing since before 06:00 UTC on 11 December 2026,
+--     the end of the 10th's trading day: those that owe more than has gone
 --     on the tab since then.
 --   * only blocks between 11 and 31 December 2026. The cron pattern is
 --     daily, so a job that somehow survived must not block anyone on a
@@ -160,7 +159,7 @@ begin
   perform set_config('auditlog.via', 'cron:tab-auto-block-dec-2026', true);
 
   if p_today between date '2026-12-11' and date '2026-12-31' then
-    v_count := auto_block_outstanding_tabs(timestamptz '2026-12-10 06:00:00+00');
+    v_count := auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00');
   end if;
 
   begin
