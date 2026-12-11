@@ -210,7 +210,7 @@ delete from tab_auto_block_runs;
 select pg_temp.caller('till', 'GET', '/tab_auto_block_runs', 'tok-kim');
 select pg_temp.ok(pg_temp.refused($sql$select * from tab_auto_block_runs$sql$),
   'a till cannot read the run marker');
-select pg_temp.ok(pg_temp.refused($sql$insert into tab_auto_block_runs (job) values ('tab-auto-block-dec-2026')$sql$),
+select pg_temp.ok(pg_temp.refused($sql$insert into tab_auto_block_runs (id) values ('tab-auto-block-dec-2026')$sql$),
   'nor write it (which would stop the block from ever running)');
 select pg_temp.ok(pg_temp.refused($sql$delete from tab_auto_block_runs$sql$),
   'nor remove it (which would let the block run again)');
@@ -252,7 +252,7 @@ update members set notes = 'after the run' where id = '7ab10000-0000-0000-0000-0
 select pg_temp.ok(:blocked_count >= (select count(*) from members where id::text like '7ab10000-%' and tab_block_auto)
               and (select count(*) from members where id::text like '7ab10000-%' and tab_block_auto) >= 15,
   'the run reports how many tabs it blocked');
-select pg_temp.ok((select count(*) = 1 and min(blocked) = :blocked_count and min(job) = 'tab-auto-block-dec-2026'
+select pg_temp.ok((select count(*) = 1 and min(blocked) = :blocked_count and min(id) = 'tab-auto-block-dec-2026'
                      from tab_auto_block_runs),
   'and leaves its marker, with the count');
 select pg_temp.ok((select count(*) = 2 and bool_and(l.via not like 'cron:%')
@@ -465,9 +465,10 @@ select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_balance
   'and the tab Nikki unblocked stays unblocked');
 select pg_temp.ok((select count(*) = 1 from tab_auto_block_runs), 'and there is still one marker');
 savepoint by_hand;
-select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00') >= 1
-              and (select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000007'),
+select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00') >= 1,
   'the block function itself, run by hand, is not held back by the marker');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000007'),
+  'and blocks that tab again');
 rollback to savepoint by_hand;
 
 -- ── C. Undo ──────────────────────────────────────────────────────────────

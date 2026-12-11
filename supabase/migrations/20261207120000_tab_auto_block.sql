@@ -11,17 +11,25 @@
 -- even after payment.
 --
 --   1. members.tab_block_auto / tab_auto_unblocked_at
---   2. auto_block_outstanding_tabs() and the one-shot pg_cron job
+--   2. auto_block_outstanding_tabs(), and run_tab_auto_block_dec_2026():
+--      the one run, made by the last statement of this file (section 6)
 --   3. the unblock guard also protects tab_block_auto and
 --      tab_auto_unblocked_at
 --   4. members_tab_auto_unblock: the lift, in one place for every way a tab
 --      can clear (till settle, part payment reaching zero, one more and
 --      settle, card payment from the member app, adjustment, removed drink)
 --   5. undo_tab_settlement puts an automatic block back
+--   6. the run itself
+--
+-- THE BLOCK HAPPENS AS THIS MIGRATION IS APPLIED (between 11 and 31
+-- December 2026, once). There is no scheduled job.
 --
 -- Nothing here touches the audit layer's own functions or triggers, so
 -- auditlog.accept_manifest() is not called. The new columns are captured
--- like any other (the capture trigger stores whole rows).
+-- like any other (the capture trigger stores whole rows). The one new
+-- table is given the capture triggers the documented way, with
+-- auditlog.attach_all(): the manifest is of trigger definitions with the
+-- table name taken out, so that changes nothing in it either.
 
 -- Adding columns and triggers takes a brief lock on members. If a till is
 -- mid-sale for longer than this, fail cleanly (nothing applied) so the
@@ -124,69 +132,100 @@ begin
 end;
 $$;
 
--- Not for tills, members or anonymous callers: the job and the SQL editor only.
+-- Not for tills, members or anonymous callers: this migration and the SQL editor only.
 revoke execute on function auto_block_outstanding_tabs(timestamptz) from public, anon, authenticated;
 
--- What the pg_cron job runs. Separate from the function above so that the
--- function stays a plain "block what is outstanding" that can be run by
--- hand, while the job:
+-- The marker that makes the run below happen once. One row per run made;
+-- there is only ever one. A table because nothing else in the schema could
+-- hold it: the only settings table is auditlog.settings, which is the
+-- audit layer's own (one fixed row, and its code is fingerprinted).
+--
+-- Nobody but the database reads or writes it: row security on with no
+-- policy, and Supabase's default grants to the API roles taken away. A
+-- till that could insert the row would stop the block from ever running;
+-- one that could delete it would let it run twice.
+--
+-- It is a table in schema public, so the audit layer expects to be
+-- recording it (auditlog.coverage() would report it as a gap every night
+-- otherwise). attach_all() only touches tables that lack the triggers, so
+-- here it locks nothing but this new, empty table. The key is called id
+-- because the capture trigger is created with the key column's name in it
+-- and the audit manifest fingerprints the distinct trigger definitions: a
+-- key by any other name would be a definition it has not seen, and would
+-- need accept_manifest().
+create table if not exists public.tab_auto_block_runs (
+  id text primary key,
+  ran_at timestamptz not null default now(),
+  blocked integer
+);
+comment on table public.tab_auto_block_runs is
+  'One row once run_tab_auto_block_dec_2026() has made its one run: when, and how many tabs it blocked. While the row is there the run will not happen again.';
+alter table public.tab_auto_block_runs enable row level security;
+revoke all on table public.tab_auto_block_runs from public, anon, authenticated;
+select auditlog.attach_all();
+
+-- The one run. Called by the last statement of this migration (section 6)
+-- and by nothing else: there is no scheduled job. Separate from the
+-- function above so that that one stays a plain "block what is
+-- outstanding" that can be run by hand, while this:
 --   * names itself in the audit log. auditlog.ctx() reads auditlog.via for
 --     work that is not an API request (as auditlog.seal_job does), so each
 --     block is recorded as made by "Automatic job", not by "someone working
---     directly in the database". Must be set before anything in this
---     transaction asks who is calling.
+--     directly in the database". THE NAME IS HISTORICAL: it was first
+--     written as a pg_cron job, and the till's wording for these entries
+--     (src/lib/audit/describe.js) is keyed on 'cron:'. It is run by the
+--     migration.
+--     auditlog.ctx() remembers its answer for the whole transaction, so
+--     the memory is cleared as the name is set, and the name is taken off
+--     and the memory cleared again on the way out: whatever else runs in
+--     the same transaction, before or after (the rest of a migration,
+--     other statements pasted into the SQL editor), is recorded as what it
+--     is and not as this.
 --   * blocks only tabs owing since before 06:00 UTC on 11 December 2026,
 --     the end of the 10th's trading day: those that owe more than has gone
 --     on the tab since then.
---   * only blocks between 11 and 31 December 2026. The cron pattern is
---     daily, so a job that somehow survived must not block anyone on a
---     later date; and 10 December has gone, so nothing may act as if it
---     were still to come.
---   * removes itself the first time it fires, whatever the date. In its
---     own block: failing to unschedule must not undo the block that has
---     just been made (a second firing would find nothing new to block
---     among the same old tabs, and stops on 31 December regardless).
--- p_today exists so the tests can run it for a chosen day.
-create or replace function run_tab_auto_block_dec_2026(p_today date default (now() at time zone 'UTC')::date)
+--   * only acts between 11 and 31 December 2026. Every database built from
+--     these migrations runs this (a local one, CI, a restore that is
+--     migrated again next year): outside those dates it does nothing at
+--     all and leaves no marker.
+--   * acts ONCE. Running the plain function twice is harmless only while
+--     nobody has been unblocked in between: a second run would block again
+--     every tab Admin or Nikki had chosen to unblock early that still owed
+--     old debt. So the marker row is written first (two runs at the same
+--     moment: the second waits on the primary key, then finds it taken)
+--     and in the same transaction as the block: either both happen or
+--     neither does. To run it again on purpose, delete the row.
+-- Returns how many tabs it blocked. p_today exists so the tests can run it
+-- for a chosen day.
+create or replace function public.run_tab_auto_block_dec_2026(p_today date default (now() at time zone 'UTC')::date)
 returns integer
 language plpgsql
 security definer
 set search_path = public
 as $$
 declare
+  v_via_before text := coalesce(current_setting('auditlog.via', true), '');
   v_count integer := 0;
 begin
   perform set_config('auditlog.via', 'cron:tab-auto-block-dec-2026', true);
+  perform set_config('auditlog.ctx_cache', '', true);
 
   if p_today between date '2026-12-11' and date '2026-12-31' then
-    v_count := auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00');
+    insert into tab_auto_block_runs (id) values ('tab-auto-block-dec-2026')
+    on conflict (id) do nothing;
+    if found then
+      v_count := auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00');
+      update tab_auto_block_runs set blocked = v_count where id = 'tab-auto-block-dec-2026';
+    end if;
   end if;
 
-  begin
-    perform cron.unschedule('tab-auto-block-dec-2026'::text);
-  exception when others then
-    raise warning 'tab-auto-block-dec-2026 could not unschedule itself: %', sqlerrm;
-  end;
-
+  perform set_config('auditlog.via', v_via_before, true);
+  perform set_config('auditlog.ctx_cache', '', true);
   return v_count;
 end;
 $$;
 
-revoke execute on function run_tab_auto_block_dec_2026(date) from public, anon, authenticated;
-
--- Daily at 06:10 UTC (GMT in December, so 06:10 at the bar), ten minutes
--- after a trading day ends. The date this was meant for, 10 December, had
--- passed before it went live, so there is no date in the pattern: the job
--- does its work the first morning after the migration is live and then
--- removes itself (see above). Not guarded with an exception handler,
--- unlike the audit schedules: this job is already late, so if pg_cron is
--- missing the migration must fail where someone will see it.
--- cron.schedule() by name replaces an existing job of the same name.
-select cron.schedule(
-  'tab-auto-block-dec-2026',
-  '10 6 * * *',
-  'select run_tab_auto_block_dec_2026()'
-);
+revoke execute on function public.run_tab_auto_block_dec_2026(date) from public, anon, authenticated;
 
 -- ── 3. The guard also protects tab_block_auto and tab_auto_unblocked_at ──
 
@@ -203,7 +242,7 @@ select cron.schedule(
 -- "is distinct from", so a row re-sent with either value unchanged is fine.
 -- The app's own code that must set them (undo_tab_settlement, below) says
 -- so with tabs.auto_block_ok, the same way unblock_tab uses
--- tabs.unblock_ok. The cron job and the SQL editor are not API callers and
+-- tabs.unblock_ok. A migration and the SQL editor are not API callers and
 -- are not restricted.
 --
 -- The self-lifting trigger (section 4) writes both columns too, for
@@ -420,3 +459,18 @@ $$;
 
 revoke execute on function undo_tab_settlement(uuid, uuid) from public, anon;
 grant execute on function undo_tab_settlement(uuid, uuid) to authenticated;
+
+-- ── 6. The run ───────────────────────────────────────────────────────────
+
+-- LAST, so that the columns, the guard, the self-lifting trigger and undo
+-- are all in place before the first tab is blocked, and in the same
+-- transaction as all of them: if the block fails, nothing above is applied
+-- either, and the migration can be run again.
+--
+-- Between 11 and 31 December 2026 this blocks every tab that owes more
+-- than has gone on it since 06:00 UTC on 11 December, once. On any other
+-- date, and on any later run, it does nothing (section 2).
+--
+-- The lock_timeout at the top still applies: a tab row held by a payment
+-- for longer than that fails the whole migration cleanly.
+select public.run_tab_auto_block_dec_2026();
