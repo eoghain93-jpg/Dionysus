@@ -49,15 +49,31 @@ comment on column members.tab_auto_unblocked_at is
 --   auto_block_outstanding_tabs(instant)  only tabs that have been owing
 --                                         since before that instant
 --
--- "Owing since" is when the oldest thing still on the tab went on it,
--- worked out exactly as the inner opened_at of open_tab_ages
--- (20261125120000): the earliest tab drink not taken off, rung or recorded
--- after the last full settlement, or the earliest amount added by an
--- adjustment after it, whichever is first. Deliberately NOT the later of
--- that and the last payment, which is what the Tabs page shows as "unpaid
--- since": a part payment must not excuse an old debt. A member with money
--- owing and no such drink or adjustment at all (a balance from before the
--- data) counts as old and is blocked.
+-- "Owing since before the instant" means: the member owes MORE than
+-- everything that has gone on the tab since that instant. What went on
+-- since is
+--   * tab drinks not taken off, counted from when they were rung or
+--     recorded, whichever is later (as open_tab_ages, 20261125120000), and
+--   * amounts added by an adjustment,
+-- but not the "Undid ... tab payment" row undo_tab_settlement writes: that
+-- is old money put back, not something new on the tab.
+-- If the balance is no bigger than that, every penny of it can be drinks
+-- bought since, and the tab is left alone. If it is bigger, the difference
+-- can only be older debt.
+--
+-- So whatever has been paid, by whatever route, counts against the OLDEST
+-- debt first:
+--   * a part payment does not excuse an old debt (the balance still
+--     exceeds what is new);
+--   * an old tab cleared in full and run up again is not old, HOWEVER it
+--     was cleared. An earlier draft measured from members.last_settled_at,
+--     which only a full settle at the till stamps: a member who paid from
+--     the member app (record_tab_payment), or whose tab was adjusted to
+--     zero, and who then bought one drink would have been blocked for it;
+--   * a balance with nothing behind it at all (from before the data)
+--     counts as old and is blocked.
+-- This is deliberately not the "unpaid since" the Tabs page shows, which
+-- moves forward on any payment.
 --
 -- ONE statement on purpose, with the condition inline: an UPDATE re-checks
 -- its WHERE clause on each row under that row's lock, so a payment landing
@@ -90,21 +106,20 @@ begin
    where coalesce(m.tab_balance, 0) > 0
      and not m.tab_blocked
      and (p_owing_since_before is null
-          or coalesce(
-               least(
-                 (select min(greatest(o.created_at, o.recorded_at))
-                    from orders o
-                   where o.member_id = m.id
-                     and o.payment_method = 'tab'
-                     and o.status <> 'voided'
-                     and greatest(o.created_at, o.recorded_at) > coalesce(m.last_settled_at, '-infinity'::timestamptz)),
-                 (select min(a.created_at)
-                    from tab_adjustments a
-                   where a.member_id = m.id
-                     and a.amount > 0
-                     and a.created_at > coalesce(m.last_settled_at, '-infinity'::timestamptz))
-               ) < p_owing_since_before,
-               true));
+          or m.tab_balance >
+               (select coalesce(sum(o.total_amount), 0)
+                  from orders o
+                 where o.member_id = m.id
+                   and o.payment_method = 'tab'
+                   and o.status <> 'voided'
+                   and greatest(o.created_at, o.recorded_at) >= p_owing_since_before)
+             + (select coalesce(sum(a.amount), 0)
+                  from tab_adjustments a
+                 where a.member_id = m.id
+                   and a.amount > 0
+                   and a.created_at >= p_owing_since_before
+                   -- the wording undo_tab_settlement writes (section 5)
+                   and a.reason not like 'Undid % tab payment of £%'));
   get diagnostics v_count = row_count;
   return v_count;
 end;
@@ -122,7 +137,8 @@ revoke execute on function auto_block_outstanding_tabs(timestamptz) from public,
 --     directly in the database". Must be set before anything in this
 --     transaction asks who is calling.
 --   * blocks only tabs owing since before 06:00 UTC on 10 December 2026,
---     the end of the 9th's trading day.
+--     the end of the 9th's trading day: those that owe more than has gone
+--     on the tab since then.
 --   * only blocks between 11 and 31 December 2026. The cron pattern is
 --     daily, so a job that somehow survived must not block anyone on a
 --     later date; and 10 December has gone, so nothing may act as if it
