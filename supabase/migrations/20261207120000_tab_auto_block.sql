@@ -59,14 +59,25 @@ comment on column members.tab_auto_unblocked_at is
 -- "Owing since before the instant" means: the member owes MORE than
 -- everything that has gone on the tab since that instant. What went on
 -- since is
---   * tab drinks not taken off, counted from when they were rung or
---     recorded, whichever is later (as open_tab_ages, 20261125120000), and
+--   * tab drinks not taken off, counted from when they were RUNG
+--     (orders.created_at, the till's clock), and
 --   * amounts added by an adjustment,
 -- but not the "Undid ... tab payment" row undo_tab_settlement writes: that
 -- is old money put back, not something new on the tab.
 -- If the balance is no bigger than that, every penny of it can be drinks
 -- bought since, and the tab is left alone. If it is bigger, the difference
 -- can only be older debt.
+--
+-- When rung, not when recorded. A sale replayed late from a till's offline
+-- queue has a recorded_at later than its created_at (20261125120000), and
+-- open_tab_ages and the Tabs page count it from whichever is later,
+-- because their question is "is this drink on the current tab?". The
+-- question here is Nikki's: was it bought before the deadline? A drink
+-- rung before the cut-off is old debt whenever it reached the database.
+-- Nothing in 20261125120000 makes created_at unsafe for this: the till
+-- sends it with every sale (the column defaults to now() otherwise), and
+-- recorded_at is only ever the same instant or later. An order with no
+-- created_at at all would count as old.
 --
 -- So whatever has been paid, by whatever route, counts against the OLDEST
 -- debt first:
@@ -119,7 +130,7 @@ begin
                  where o.member_id = m.id
                    and o.payment_method = 'tab'
                    and o.status <> 'voided'
-                   and greatest(o.created_at, o.recorded_at) >= p_owing_since_before)
+                   and o.created_at >= p_owing_since_before)
              + (select coalesce(sum(a.amount), 0)
                   from tab_adjustments a
                  where a.member_id = m.id
@@ -287,8 +298,18 @@ create trigger members_guard_tab_unblock
 
 -- An automatic block lifts itself when the tab's balance reaches zero.
 -- One place, so every route is covered and no money function is restated.
--- Also keeps tab_block_auto honest: whenever a tab ends up unblocked (an
--- early unblock by Admin or Nikki included), the flag is cleared.
+-- Also keeps tab_block_auto honest:
+--   * whenever a tab ends up unblocked (an early unblock by Admin or Nikki
+--     included), the flag is cleared;
+--   * when a member of staff puts their name to an automatic block, it
+--     becomes a hand block. That is Block pressed at a till whose screen
+--     still showed the member unblocked: setTabBlocked (src/lib/tabs.js)
+--     sends tab_blocked = true with tab_blocked_by = the member of staff,
+--     on a row the system had already blocked with tab_blocked_by null.
+--     They meant to block this member, so the block is theirs and stays
+--     until Admin or Nikki lifts it. (The guard in section 3 has already
+--     run by now and saw tab_block_auto unchanged, so it does not take
+--     this for a till writing the flag.)
 --
 -- Known and accepted: any member of staff who adjusts an automatically
 -- blocked tab down to zero, or removes its last drink, lifts the block.
@@ -300,6 +321,10 @@ set search_path = public
 as $$
 begin
   if old.tab_blocked and old.tab_block_auto and new.tab_blocked
+     and old.tab_blocked_by is null and new.tab_blocked_by is not null then
+    new.tab_block_auto := false;
+  end if;
+  if old.tab_blocked and old.tab_block_auto and new.tab_blocked and new.tab_block_auto
      and coalesce(new.tab_balance, 0) <= 0 then
     new.tab_blocked := false;
     new.tab_blocked_at := null;
