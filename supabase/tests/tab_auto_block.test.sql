@@ -185,53 +185,81 @@ select pg_temp.ok((select count(*) = 1 and min(pronargs) = 1 from pg_proc
   'there is exactly one auto_block_outstanding_tabs: no zero-argument overload left open');
 select pg_temp.ok(not has_function_privilege('authenticated', 'run_tab_auto_block_dec_2026(date)', 'execute')
               and not has_function_privilege('anon', 'run_tab_auto_block_dec_2026(date)', 'execute'),
-  'nor the job that runs it');
+  'nor the one-off run that the migration makes');
 
-select pg_temp.ok(exists (select 1 from cron.job
-                           where jobname = 'tab-auto-block-dec-2026' and schedule = '10 6 * * *'
-                             and command like '%run_tab_auto_block_dec_2026()%'),
-  'the job is scheduled daily at 06:10 UTC (it does its work the first time it fires, then removes itself)');
+-- Nothing is scheduled: the block runs once, as the migration is applied.
+select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
+  'no job named tab-auto-block-dec-2026 is scheduled');
 
--- Fired on a day outside 11-31 December 2026: blocks nobody, removes itself.
--- (The job is put back between runs: each run takes it off.)
+-- The marker that makes the run one-shot is the database's alone.
+select pg_temp.ok((select relrowsecurity from pg_class where oid = 'public.tab_auto_block_runs'::regclass)
+              and not exists (select 1 from pg_policies where schemaname = 'public' and tablename = 'tab_auto_block_runs'),
+  'the run marker has row security on and no policy letting anyone in');
+select pg_temp.ok(not has_table_privilege('anon', 'public.tab_auto_block_runs', 'select, insert, update, delete, truncate')
+              and not has_table_privilege('authenticated', 'public.tab_auto_block_runs', 'select, insert, update, delete, truncate'),
+  'a till, a member or an anonymous caller has no rights on the run marker');
+
+-- local-db.sh applies the migration, and the migration makes the run. On a
+-- day between 11 and 31 December 2026 that run (on an empty members table,
+-- blocking nobody) leaves the marker behind; on any other day it leaves
+-- nothing. Start from the second state either way: a database on which
+-- the block has not been run. (Rolled back with everything else.)
 select pg_temp.caller('database');
-select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-10') = 0, 'on 10 December (before go-live) the job blocks nobody');
+delete from tab_auto_block_runs;
+
+select pg_temp.caller('till', 'GET', '/tab_auto_block_runs', 'tok-kim');
+select pg_temp.ok(pg_temp.refused($sql$select * from tab_auto_block_runs$sql$),
+  'a till cannot read the run marker');
+select pg_temp.ok(pg_temp.refused($sql$insert into tab_auto_block_runs (job) values ('tab-auto-block-dec-2026')$sql$),
+  'nor write it (which would stop the block from ever running)');
+select pg_temp.ok(pg_temp.refused($sql$delete from tab_auto_block_runs$sql$),
+  'nor remove it (which would let the block run again)');
+
+-- Run on a day outside 11-31 December 2026: blocks nobody, and does not
+-- use up the one run.
+select pg_temp.caller('database');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-10') = 0, 'on 10 December (before the deadline has passed) the run blocks nobody');
 select pg_temp.ok((select not tab_blocked from members where id = '7ab10000-0000-0000-0000-000000000001'),
   'and the tab is untouched');
-select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
-  'and it has unscheduled itself');
 
-select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
-select pg_temp.ok(run_tab_auto_block_dec_2026(date '2027-01-01') = 0, 'on New Year''s Day the job blocks nobody');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2027-01-01') = 0, 'on New Year''s Day the run blocks nobody');
 select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
   'and no tab is touched');
-select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
-  'and it has unscheduled itself');
 
-select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
-select pg_temp.ok(run_tab_auto_block_dec_2026(date '2027-12-11') = 0, 'a year late the job blocks nobody');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2027-12-11') = 0, 'a year late (a database rebuilt from its migrations) the run blocks nobody');
 select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
   'and no tab is touched');
-select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
-  'and it has unscheduled itself');
+select pg_temp.ok(not exists (select 1 from tab_auto_block_runs),
+  'a run outside the dates leaves no marker');
 
 -- The last day it will still act, tried and taken back.
 savepoint last_day;
 select pg_temp.caller('database');
-select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-31') >= 14, 'the job still acts on 31 December 2026');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-31') >= 15, 'the run still acts on 31 December 2026');
 rollback to savepoint last_day;
-select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
+select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto)
+              and not exists (select 1 from tab_auto_block_runs),
   'setup: that trial run was taken back');
 
--- The real run, the first morning after go-live. (The cache is cleared so
--- the job's own name is picked up, as it would be in the job's own fresh
--- transaction.)
-select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
+-- The real run. An earlier statement in the same transaction has already
+-- asked "who is calling?" (as an earlier statement of a migration might):
+-- the run must still be recorded under its own name, and what follows it
+-- must not be.
 select pg_temp.caller('database');
+update members set notes = 'before the run' where id = '7ab10000-0000-0000-0000-000000000002';
 select run_tab_auto_block_dec_2026(date '2026-12-11') as blocked_count \gset
-select pg_temp.ok(:blocked_count >= 14, 'the job reports how many tabs it blocked');
-select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
-  'and having done its work it has unscheduled itself');
+update members set notes = 'after the run' where id = '7ab10000-0000-0000-0000-000000000002';
+select pg_temp.ok(:blocked_count >= (select count(*) from members where id::text like '7ab10000-%' and tab_block_auto)
+              and (select count(*) from members where id::text like '7ab10000-%' and tab_block_auto) >= 15,
+  'the run reports how many tabs it blocked');
+select pg_temp.ok((select count(*) = 1 and min(blocked) = :blocked_count and min(job) = 'tab-auto-block-dec-2026'
+                     from tab_auto_block_runs),
+  'and leaves its marker, with the count');
+select pg_temp.ok((select count(*) = 2 and bool_and(l.via not like 'cron:%')
+                     from auditlog.log l
+                    where l.table_name = 'members' and l.row_pk = '7ab10000-0000-0000-0000-000000000002'
+                      and l.action = 'update' and l.changed @> array['notes']),
+  'work done before and after the run in the same transaction is not recorded as the run''s');
 
 select pg_temp.ok((select tab_blocked and tab_block_auto and tab_blocked_at is not null and tab_blocked_by is null
                      from members where id = '7ab10000-0000-0000-0000-000000000001'),
@@ -250,7 +278,7 @@ select pg_temp.ok(exists (
        and l.actor = 'database' and l.via = 'cron:tab-auto-block-dec-2026'
        and l.changed @> array['tab_blocked', 'tab_block_auto']
        and (l.new_data ->> 'tab_block_auto')::boolean),
-  'the log records the block as made by the job');
+  'the log records the block as made by the automatic run');
 
 -- Old debt is blocked...
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000012'),
@@ -288,8 +316,8 @@ select pg_temp.ok((select not tab_blocked and not tab_block_auto from members wh
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001b'),
   'nor one whose old drinks were cleared by an adjustment, with one drink since the cut-off');
 
--- A second run finds nothing to do.
-select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-12') = 0, 'the job fired again the next morning blocks nobody');
+-- A second run does nothing.
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-12') = 0, 'run again the next day it blocks nobody');
 select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00') = 0, 'running the block again changes nothing');
 
 -- Run by hand with no cutoff it is the plain rule: everything owing.
@@ -424,6 +452,23 @@ select pg_temp.caller('database');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_auto_unblocked_at is null and tab_balance = 4.00
                      from members where id = '7ab10000-0000-0000-0000-000000000007'),
   'Nikki''s unblock clears the automatic flag (and is not recorded as a self-lift)');
+
+-- The run is one-shot. ...07 still owes 4.00 from before the cut-off, and
+-- Nikki has chosen to unblock it: a second run (the migration applied
+-- again, a database restored and re-migrated) must not overrule her. The
+-- plain function is not held back by the marker: run by hand it would
+-- block the tab again, which is what running it by hand means.
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-12') = 0,
+  'a second run blocks nobody, although a tab unblocked early still owes old debt');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_balance = 4.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000007'),
+  'and the tab Nikki unblocked stays unblocked');
+select pg_temp.ok((select count(*) = 1 from tab_auto_block_runs), 'and there is still one marker');
+savepoint by_hand;
+select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00') >= 1
+              and (select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000007'),
+  'the block function itself, run by hand, is not held back by the marker');
+rollback to savepoint by_hand;
 
 -- ── C. Undo ──────────────────────────────────────────────────────────────
 
