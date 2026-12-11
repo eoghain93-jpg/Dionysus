@@ -1,7 +1,7 @@
 -- Tests for 20261207120000_tab_auto_block.sql: the one-off block of tabs
--- unpaid since before 10 December 2026 (run the first morning after
--- go-live), automatic blocks that lift themselves when the tab clears, and
--- undo putting the block back.
+-- not settled by end of play on 10 December 2026 (06:00 UTC on the 11th),
+-- automatic blocks that lift themselves when the tab clears, and undo
+-- putting the block back.
 --
 -- Run with: supabase/tests/local-db.sh up && supabase/tests/local-db.sh test
 --
@@ -77,22 +77,23 @@ insert into members (id, name, membership_number, tab_balance) values
   ('7ab10000-0000-0000-0000-000000000009', 'Statement Lists The Flag', 'T-AB-09', 3.00),
   ('7ab10000-0000-0000-0000-00000000000a', 'Adjusted To Zero', 'T-AB-10', 5.00);
 
--- Who the job may and may not block. Nikki's rule is "tabs still unpaid
--- after the 10th": debt for drinks up to the end of the 9th's trading day,
--- which ends at 06:00 UTC on the 10th. The job runs late (the first morning
--- after go-live), so a tab made up only of drinks from the 10th onward is
--- not blocked. Members ...01 to ...0a above have a balance and no orders or
--- adjustments at all (a balance from before the data): they count as old.
+-- Who the block may and may not catch. Nikki's rule: all tabs had to be
+-- settled by end of play on Thursday 10 December 2026. End of play is the
+-- end of the 10th's trading day, 06:00 UTC on the 11th. Old debt is
+-- anything put on the tab before that instant and still unpaid; a tab made
+-- up only of drinks bought at or after it is not blocked. Members ...01 to
+-- ...0a above have a balance and no orders or adjustments at all (a balance
+-- from before the data): they count as old.
 insert into members (id, name, membership_number, tab_balance, last_settled_at) values
   ('7ab10000-0000-0000-0000-000000000011', 'New Drinks Only', 'T-AB-21', 10.80, null),
   ('7ab10000-0000-0000-0000-000000000012', 'Old Drink And Newer Ones', 'T-AB-22', 10.80, null),
-  ('7ab10000-0000-0000-0000-000000000013', 'Old Tab Part Paid At The Till On The 10th', 'T-AB-23', 15.00, null),
+  ('7ab10000-0000-0000-0000-000000000013', 'Old Tab Part Paid At The Till On The 11th', 'T-AB-23', 15.00, null),
   ('7ab10000-0000-0000-0000-000000000014', 'Old Tab Part Paid By App On The 11th', 'T-AB-24', 12.00, null),
   ('7ab10000-0000-0000-0000-000000000015', 'New Adjustment Only', 'T-AB-25', 4.00, null),
   ('7ab10000-0000-0000-0000-000000000016', 'Old Adjustment', 'T-AB-26', 4.00, null),
-  ('7ab10000-0000-0000-0000-000000000017', 'Paid Off On The 10th Then New Drinks', 'T-AB-27', 5.40,
-   timestamptz '2026-12-10 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000018', 'Last Orders On The 9th', 'T-AB-28', 5.40, null),
+  ('7ab10000-0000-0000-0000-000000000017', 'Paid Off On The 11th Then New Drinks', 'T-AB-27', 5.40,
+   timestamptz '2026-12-11 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000018', 'Last Orders On The 10th', 'T-AB-28', 5.40, null),
   ('7ab10000-0000-0000-0000-000000000019', 'Old Drink Taken Off, New Drink Left', 'T-AB-29', 5.40, null),
   -- An old tab can be cleared without last_settled_at ever being stamped:
   -- only a full settle at the till stamps it. A card payment from the
@@ -100,58 +101,62 @@ insert into members (id, name, membership_number, tab_balance, last_settled_at) 
   ('7ab10000-0000-0000-0000-00000000001a', 'Old Tab Paid Off By App, New Drink Since', 'T-AB-30', 5.40, null),
   ('7ab10000-0000-0000-0000-00000000001b', 'Old Tab Adjusted To Zero, New Drink Since', 'T-AB-31', 5.40, null),
   ('7ab10000-0000-0000-0000-00000000001c', 'Old Tab Nearly Paid Off By App, New Drink Since', 'T-AB-32', 6.40, null),
-  ('7ab10000-0000-0000-0000-00000000001d', 'Old Tab Paid On The 11th, Payment Undone', 'T-AB-33', 9.00, null);
+  ('7ab10000-0000-0000-0000-00000000001d', 'Old Tab Paid On The 11th, Payment Undone', 'T-AB-33', 9.00, null),
+  -- The 10th itself is inside the deadline: a drink bought that evening
+  -- had to be settled by end of play like any other.
+  ('7ab10000-0000-0000-0000-00000000001f', 'Drink On The Evening Of The 10th', 'T-AB-35', 5.40, null);
 
--- recorded_at is given on every row: it defaults to the database clock,
--- and a drink counts from whichever is later of rung and recorded.
+-- recorded_at is given on every row (it defaults to the database clock).
 insert into orders (member_id, payment_method, total_amount, status, is_tab_settlement, created_at, recorded_at) values
-  -- ...11: the first drink of the 10th's trading day, on the stroke of 06:00, and one that evening
-  ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-10 06:00:00+00', '2026-12-10 06:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-10 21:15:00+00', '2026-12-10 21:15:00+00'),
-  -- ...12: one drink on the 8th, one on the 10th
-  ('7ab10000-0000-0000-0000-000000000012', 'tab', 5.40, 'paid', false, '2026-12-08 21:00:00+00', '2026-12-08 21:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000012', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
-  -- ...13: 20.00 of drinks on the 5th (an order from before recorded_at existed), 5.00 paid at the till on the 10th
+  -- ...11: the first drink of the 11th's trading day, on the stroke of 06:00, and one that evening
+  ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-11 06:00:00+00', '2026-12-11 06:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-11 21:15:00+00', '2026-12-11 21:15:00+00'),
+  -- ...12: one drink on the 9th, one on the 11th
+  ('7ab10000-0000-0000-0000-000000000012', 'tab', 5.40, 'paid', false, '2026-12-09 21:00:00+00', '2026-12-09 21:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000012', 'tab', 5.40, 'paid', false, '2026-12-11 21:00:00+00', '2026-12-11 21:00:00+00'),
+  -- ...13: 20.00 of drinks on the 5th (an order from before recorded_at existed), 5.00 paid at the till on the 11th
   ('7ab10000-0000-0000-0000-000000000013', 'tab', 20.00, 'paid', false, '2026-12-05 20:00:00+00', null),
-  ('7ab10000-0000-0000-0000-000000000013', 'cash', 5.00, 'paid', true, '2026-12-10 19:00:00+00', '2026-12-10 19:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000013', 'cash', 5.00, 'paid', true, '2026-12-11 19:00:00+00', '2026-12-11 19:00:00+00'),
   -- ...14: 18.00 of drinks on the 6th, 6.00 paid from the member app on the 11th (tab_payments, below)
   ('7ab10000-0000-0000-0000-000000000014', 'tab', 18.00, 'paid', false, '2026-12-06 20:00:00+00', '2026-12-06 20:00:00+00'),
-  -- ...17: an old drink paid off in full on the evening of the 10th, then one more
+  -- ...17: an old drink paid off in full on the evening of the 11th, then one more
   ('7ab10000-0000-0000-0000-000000000017', 'tab', 5.40, 'paid', false, '2026-12-07 20:00:00+00', '2026-12-07 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000017', 'card', 5.40, 'paid', true, '2026-12-10 20:00:00+00', '2026-12-10 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000017', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
-  -- ...18: the last drink of the 9th's trading day, a second before the cutoff
-  ('7ab10000-0000-0000-0000-000000000018', 'tab', 5.40, 'paid', false, '2026-12-10 05:59:59+00', '2026-12-10 05:59:59+00'),
-  -- ...19: a drink on the 8th that was taken off the tab (voided), and one on the 10th
-  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'voided', false, '2026-12-08 21:00:00+00', '2026-12-08 21:00:00+00'),
-  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
-  -- ...1a: 18.00 of drinks on the 5th, all of it paid from the member app on the 8th (tab_payments, below), one drink on the 10th
+  ('7ab10000-0000-0000-0000-000000000017', 'card', 5.40, 'paid', true, '2026-12-11 20:00:00+00', '2026-12-11 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000017', 'tab', 5.40, 'paid', false, '2026-12-11 21:00:00+00', '2026-12-11 21:00:00+00'),
+  -- ...18: the last drink of the 10th's trading day, a second before the cut-off
+  ('7ab10000-0000-0000-0000-000000000018', 'tab', 5.40, 'paid', false, '2026-12-11 05:59:59+00', '2026-12-11 05:59:59+00'),
+  -- ...19: a drink on the 9th that was taken off the tab (voided), and one on the 11th
+  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'voided', false, '2026-12-09 21:00:00+00', '2026-12-09 21:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'paid', false, '2026-12-11 21:00:00+00', '2026-12-11 21:00:00+00'),
+  -- ...1a: 18.00 of drinks on the 5th, all of it paid from the member app on the 8th (tab_payments, below), one drink on the 11th
   ('7ab10000-0000-0000-0000-00000000001a', 'tab', 18.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-00000000001a', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001a', 'tab', 5.40, 'paid', false, '2026-12-11 21:00:00+00', '2026-12-11 21:00:00+00'),
   -- ...1b: the same, cleared by an adjustment on the 9th (tab_adjustments, below)
   ('7ab10000-0000-0000-0000-00000000001b', 'tab', 18.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-00000000001b', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  ('7ab10000-0000-0000-0000-00000000001b', 'tab', 5.40, 'paid', false, '2026-12-11 21:00:00+00', '2026-12-11 21:00:00+00'),
   -- ...1c: the same, but the app payment was 1.00 short: 1.00 of the old drinks is still owed
   ('7ab10000-0000-0000-0000-00000000001c', 'tab', 18.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-00000000001c', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
-  -- ...1d: 9.00 of drinks on the 5th, paid at the till on the 11th and the payment undone (as undo_tab_settlement
-  --        leaves it: the payment voided, last_settled_at put back, and an "Undid" adjustment, below)
+  ('7ab10000-0000-0000-0000-00000000001c', 'tab', 5.40, 'paid', false, '2026-12-11 21:00:00+00', '2026-12-11 21:00:00+00'),
+  -- ...1d: 9.00 of drinks on the 5th, paid at the till on the evening of the 11th and the payment undone (as
+  --        undo_tab_settlement leaves it: the payment voided, last_settled_at put back, and an "Undid" adjustment, below)
   ('7ab10000-0000-0000-0000-00000000001d', 'tab', 9.00, 'paid', false, '2026-12-05 20:00:00+00', '2026-12-05 20:00:00+00'),
-  ('7ab10000-0000-0000-0000-00000000001d', 'cash', 9.00, 'voided', true, '2026-12-11 01:00:00+00', '2026-12-11 01:00:00+00');
+  ('7ab10000-0000-0000-0000-00000000001d', 'cash', 9.00, 'voided', true, '2026-12-11 19:00:00+00', '2026-12-11 19:00:00+00'),
+  -- ...1f: one drink on the evening of the 10th
+  ('7ab10000-0000-0000-0000-00000000001f', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00');
 
 insert into tab_payments (member_id, amount, stripe_payment_intent_id, created_at) values
-  ('7ab10000-0000-0000-0000-000000000014', 6.00, 'pi_test_tab_auto_block_part', '2026-12-11 01:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000014', 6.00, 'pi_test_tab_auto_block_part', '2026-12-11 12:00:00+00'),
   ('7ab10000-0000-0000-0000-00000000001a', 18.00, 'pi_test_tab_auto_block_full', '2026-12-08 12:00:00+00'),
   ('7ab10000-0000-0000-0000-00000000001c', 17.00, 'pi_test_tab_auto_block_short', '2026-12-08 12:00:00+00');
 
 insert into tab_adjustments (member_id, amount, reason, staff_id, created_at) values
-  ('7ab10000-0000-0000-0000-000000000015', 4.00, 'test: added on the 10th', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-10 12:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000015', 4.00, 'test: added on the 11th', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-11 12:00:00+00'),
   ('7ab10000-0000-0000-0000-000000000016', 4.00, 'test: added on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00'),
   -- a reduction is not something owed: it never makes a tab "old"
   ('7ab10000-0000-0000-0000-000000000015', -1.00, 'test: taken off on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00'),
   ('7ab10000-0000-0000-0000-00000000001b', -18.00, 'test: written off on the 9th', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-09 12:00:00+00'),
   -- the row undo_tab_settlement writes: money put BACK on the tab, not new debt
-  ('7ab10000-0000-0000-0000-00000000001d', 9.00, 'Undid cash tab payment of £9.00 taken at 01:00', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-11 01:05:00+00');
+  ('7ab10000-0000-0000-0000-00000000001d', 9.00, 'Undid cash tab payment of £9.00 taken at 19:00', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-11 19:05:00+00');
 
 update members
    set tab_blocked = true, tab_blocked_at = now() - interval '3 days',
@@ -249,41 +254,43 @@ select pg_temp.ok(exists (
 
 -- Old debt is blocked...
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000012'),
-  'a tab with a drink from before the 10th and newer drinks is blocked');
+  'a tab with a drink from before the cut-off and newer drinks is blocked');
 select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 15.00
                      from members where id = '7ab10000-0000-0000-0000-000000000013'),
-  'an old tab part paid at the till on the 10th is still blocked');
+  'an old tab part paid at the till on the 11th is still blocked');
 select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 12.00
                      from members where id = '7ab10000-0000-0000-0000-000000000014'),
   'an old tab part paid from the member app on the 11th is still blocked');
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000016'),
-  'an amount added to a tab before the 10th counts as old debt');
+  'an amount added to a tab before the cut-off counts as old debt');
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000018'),
-  'the last drink of the 9th''s trading day (05:59:59 on the 10th) is old debt');
+  'the last drink of the 10th''s trading day (05:59:59 on the 11th) is old debt');
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001c'),
   'an old tab the member app paid all but 1.00 of still has old debt on it, whatever was bought since');
 select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001d'),
   'an old tab whose payment on the 11th was undone is old debt again: the amount put back is not a new drink');
--- ...a tab run up only since the 10th is not.
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001f'),
+  'a drink bought on the evening of the 10th and not paid by end of play is old debt');
+-- ...a tab run up only since the cut-off is not.
 select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_blocked_at is null
                      from members where id = '7ab10000-0000-0000-0000-000000000011'),
-  'a tab opened only on or after 06:00 UTC on the 10th is not blocked by the job');
+  'a tab opened only at or after 06:00 UTC on the 11th is not blocked');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000015'),
-  'nor one that is only an amount added since the 10th (an older reduction does not count)');
+  'nor one that is only an amount added since the cut-off (an older reduction does not count)');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000017'),
-  'nor one paid off in full on the 10th and run up again since');
+  'nor one paid off in full on the 11th and run up again since');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000019'),
   'nor one whose only older drink was taken off the tab');
 -- However the old tab was cleared: only a full settle at the till stamps
 -- last_settled_at, so the rule cannot lean on it.
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001a'),
-  'nor one whose old drinks were paid off in full from the member app, with one drink since the 10th');
+  'nor one whose old drinks were paid off in full from the member app, with one drink since the cut-off');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-00000000001b'),
-  'nor one whose old drinks were cleared by an adjustment, with one drink since the 10th');
+  'nor one whose old drinks were cleared by an adjustment, with one drink since the cut-off');
 
 -- A second run finds nothing to do.
 select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-12') = 0, 'the job fired again the next morning blocks nobody');
-select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-10 06:00:00+00') = 0, 'running the block again changes nothing');
+select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-11 06:00:00+00') = 0, 'running the block again changes nothing');
 
 -- Run by hand with no cutoff it is the plain rule: everything owing.
 select pg_temp.ok(auto_block_outstanding_tabs() >= 6, 'run by hand with no cutoff, it blocks every tab still owing');
@@ -291,7 +298,7 @@ select pg_temp.ok((select bool_and(tab_blocked and tab_block_auto and tab_blocke
                     where id in ('7ab10000-0000-0000-0000-000000000011', '7ab10000-0000-0000-0000-000000000015',
                                  '7ab10000-0000-0000-0000-000000000017', '7ab10000-0000-0000-0000-000000000019',
                                  '7ab10000-0000-0000-0000-00000000001a', '7ab10000-0000-0000-0000-00000000001b')),
-  'including the tabs opened since the 10th');
+  'including the tabs opened since the cut-off');
 select pg_temp.ok((select not tab_blocked and not tab_block_auto
                      from members where id = '7ab10000-0000-0000-0000-000000000002'),
   'still not a zero balance');
