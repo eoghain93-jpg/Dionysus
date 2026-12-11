@@ -31,19 +31,23 @@
 -- auditlog.attach_all(): the manifest is of trigger definitions with the
 -- table name taken out, so that changes nothing in it either.
 
--- Adding columns and triggers takes a brief lock on members. If a till is
--- mid-sale for longer than this, fail cleanly (nothing applied) so the
+-- Adding columns and triggers takes a brief lock on members, and the run
+-- at the end locks each tab row it blocks. If a till is mid-sale for
+-- longer than this, fail cleanly (nothing applied, nobody blocked) so the
 -- migration can simply be run again.
+--
+-- Everything outside a function body below is schema-qualified: nothing
+-- depends on the search_path of whoever applies this.
 set local lock_timeout = '10s';
 
 -- ── 1. Columns ───────────────────────────────────────────────────────────
 
-alter table members add column if not exists tab_block_auto boolean not null default false;
-alter table members add column if not exists tab_auto_unblocked_at timestamptz;
+alter table public.members add column if not exists tab_block_auto boolean not null default false;
+alter table public.members add column if not exists tab_auto_unblocked_at timestamptz;
 
-comment on column members.tab_block_auto is
+comment on column public.members.tab_block_auto is
   'True while the current tab block was made by the system (auto_block_outstanding_tabs), not by a member of staff. Such a block lifts itself when the balance reaches zero. Always false when tab_blocked is false.';
-comment on column members.tab_auto_unblocked_at is
+comment on column public.members.tab_auto_unblocked_at is
   'When an automatic tab block last lifted itself. Read by undo_tab_settlement to put the block back if the payment that lifted it is undone.';
 
 -- ── 2. The block ─────────────────────────────────────────────────────────
@@ -99,15 +103,18 @@ comment on column members.tab_auto_unblocked_at is
 -- or waits and then lifts the block through the trigger below.
 --
 -- Members staff have already blocked are skipped by "not tab_blocked" and
--- so keep their manual block exactly as it is. Safe to run again: a second
--- run finds nothing to do.
+-- so keep their manual block exactly as it is. Run again straight away it
+-- finds nothing to do; run again LATER it blocks again any tab that Admin
+-- or Nikki has unblocked in the meantime and that still qualifies. That is
+-- what running it by hand means, and why the one automatic run (below) is
+-- held to once by a marker and this function is not.
 --
 -- One function with a defaulted parameter, not two: an earlier draft had
 -- no parameter, and a zero-argument overload left behind would make the
 -- bare call ambiguous.
-drop function if exists auto_block_outstanding_tabs();
+drop function if exists public.auto_block_outstanding_tabs();
 
-create or replace function auto_block_outstanding_tabs(p_owing_since_before timestamptz default null)
+create or replace function public.auto_block_outstanding_tabs(p_owing_since_before timestamptz default null)
 returns integer
 language plpgsql
 security definer
@@ -144,7 +151,7 @@ end;
 $$;
 
 -- Not for tills, members or anonymous callers: this migration and the SQL editor only.
-revoke execute on function auto_block_outstanding_tabs(timestamptz) from public, anon, authenticated;
+revoke execute on function public.auto_block_outstanding_tabs(timestamptz) from public, anon, authenticated;
 
 -- The marker that makes the run below happen once. One row per run made;
 -- there is only ever one. A table because nothing else in the schema could
@@ -260,7 +267,7 @@ revoke execute on function public.run_tab_auto_block_dec_2026(date) from public,
 -- payments taken by tills. That never reaches this guard: the guard fires
 -- only for columns the STATEMENT names, and it has already run by the time
 -- that trigger changes anything.
-create or replace function members_guard_tab_unblock()
+create or replace function public.members_guard_tab_unblock()
 returns trigger
 language plpgsql
 security definer
@@ -289,10 +296,10 @@ begin
 end;
 $$;
 
-drop trigger if exists members_guard_tab_unblock on members;
+drop trigger if exists members_guard_tab_unblock on public.members;
 create trigger members_guard_tab_unblock
-  before update of tab_blocked, tab_block_auto, tab_auto_unblocked_at on members
-  for each row execute function members_guard_tab_unblock();
+  before update of tab_blocked, tab_block_auto, tab_auto_unblocked_at on public.members
+  for each row execute function public.members_guard_tab_unblock();
 
 -- ── 4. Self-lifting ──────────────────────────────────────────────────────
 
@@ -314,7 +321,7 @@ create trigger members_guard_tab_unblock
 -- Known and accepted: any member of staff who adjusts an automatically
 -- blocked tab down to zero, or removes its last drink, lifts the block.
 -- Both are already recorded in the audit log with who did it.
-create or replace function members_tab_auto_unblock()
+create or replace function public.members_tab_auto_unblock()
 returns trigger
 language plpgsql
 set search_path = public
@@ -361,10 +368,10 @@ $$;
 -- "members_auto_unblock" would sort BEFORE the guard and break the second
 -- point. supabase/tests/tab_auto_block.test.sql asserts the order and that
 -- nothing fires after this.
-drop trigger if exists members_tab_auto_unblock on members;
+drop trigger if exists members_tab_auto_unblock on public.members;
 create trigger members_tab_auto_unblock
-  before update on members
-  for each row execute function members_tab_auto_unblock();
+  before update on public.members
+  for each row execute function public.members_tab_auto_unblock();
 
 -- ── 5. Undo puts an automatic block back ─────────────────────────────────
 
@@ -380,7 +387,7 @@ create trigger members_tab_auto_unblock
 --
 -- tab_blocked_at becomes the time of the undo: the original time was
 -- cleared when the block lifted.
-create or replace function undo_tab_settlement(
+create or replace function public.undo_tab_settlement(
   p_order_id uuid,
   p_staff_id uuid
 )
@@ -482,8 +489,8 @@ begin
 end;
 $$;
 
-revoke execute on function undo_tab_settlement(uuid, uuid) from public, anon;
-grant execute on function undo_tab_settlement(uuid, uuid) to authenticated;
+revoke execute on function public.undo_tab_settlement(uuid, uuid) from public, anon;
+grant execute on function public.undo_tab_settlement(uuid, uuid) to authenticated;
 
 -- ── 6. The run ───────────────────────────────────────────────────────────
 
