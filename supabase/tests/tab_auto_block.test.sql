@@ -1,0 +1,435 @@
+-- Tests for 20261207120000_tab_auto_block.sql: the one-off block of tabs
+-- unpaid since before 10 December 2026 (run the first morning after
+-- go-live), automatic blocks that lift themselves when the tab clears, and
+-- undo putting the block back.
+--
+-- Run with: supabase/tests/local-db.sh up && supabase/tests/local-db.sh test
+--
+-- One transaction, rolled back. audit.test.sql runs first and leaves its
+-- members behind, so every assertion here is about this file's own rows.
+
+\set ON_ERROR_STOP 1
+\set QUIET 1
+\o /dev/null
+set client_min_messages = warning;
+
+begin;
+
+create function pg_temp.ok(cond boolean, msg text) returns void language plpgsql as
+$$ begin if cond is not true then raise exception 'ASSERTION FAILED: %', msg; end if; end $$;
+
+-- Did this statement raise? (Runs as whoever pg_temp.caller last became.)
+create function pg_temp.refused(p_sql text) returns boolean language plpgsql as $$
+begin
+  execute p_sql;
+  return false;
+exception when others then
+  return true;
+end $$;
+
+-- Become a caller the way PostgREST would present one. auditlog.ctx()
+-- caches who is calling for the whole transaction, so the cache is cleared
+-- on every switch.
+--   'database'  no request at all: the SQL editor, a migration, a cron job
+--   'till'      the test till device, optionally with a staff session token
+create function pg_temp.caller(p_who text, p_method text default null, p_path text default null, p_token text default null)
+returns void language plpgsql as $$
+begin
+  perform set_config('auditlog.ctx_cache', '', true);
+  if p_who = 'database' then
+    perform set_config('role', 'none', true);
+    perform set_config('request.jwt.claims', '', true);
+    perform set_config('request.headers', '', true);
+    perform set_config('request.method', '', true);
+    perform set_config('request.path', '', true);
+    return;
+  end if;
+  perform set_config('request.jwt.claims',
+    jsonb_build_object('role', 'authenticated', 'sub', '7ab10000-0000-0000-0000-0000000000d1')::text, true);
+  perform set_config('request.headers',
+    (jsonb_build_object('user-agent', 'TestBrowser/1.0', 'cf-connecting-ip', '203.0.113.30', 'x-app-build', 'test123')
+     || case when p_token is null then '{}'::jsonb else jsonb_build_object('x-staff-session', p_token) end)::text, true);
+  perform set_config('request.method', p_method, true);
+  perform set_config('request.path', p_path, true);
+  perform set_config('role', 'authenticated', true);
+end $$;
+
+-- ── Setup (as the database) ──────────────────────────────────────────────
+
+insert into auth.users (id) values ('7ab10000-0000-0000-0000-0000000000d1');
+insert into till_devices (auth_user_id, till_id, name)
+values ('7ab10000-0000-0000-0000-0000000000d1', 'till-9', 'Auto block test till');
+
+-- Nikki may unblock; Kim may not.
+insert into members (id, name, membership_number, membership_tier, can_unblock_tabs) values
+  ('7ab10000-0000-0000-0000-0000000000e1', 'Nikki Test', 'T-AB-N', 'staff', true),
+  ('7ab10000-0000-0000-0000-0000000000e2', 'Kim Test', 'T-AB-K', 'staff', false);
+
+insert into members (id, name, membership_number, tab_balance) values
+  ('7ab10000-0000-0000-0000-000000000001', 'Owes And Pays In Full', 'T-AB-01', 12.50),
+  ('7ab10000-0000-0000-0000-000000000002', 'Owes Nothing', 'T-AB-02', 0),
+  ('7ab10000-0000-0000-0000-000000000003', 'Blocked By Staff', 'T-AB-03', 8.00),
+  ('7ab10000-0000-0000-0000-000000000004', 'Pays Part', 'T-AB-04', 20.00),
+  ('7ab10000-0000-0000-0000-000000000005', 'Pays By App', 'T-AB-05', 6.00),
+  ('7ab10000-0000-0000-0000-000000000006', 'Paid Then Undone', 'T-AB-06', 9.00),
+  ('7ab10000-0000-0000-0000-000000000007', 'Unblocked Early By Nikki', 'T-AB-07', 4.00),
+  ('7ab10000-0000-0000-0000-000000000008', 'Till Tries It On', 'T-AB-08', 7.00),
+  ('7ab10000-0000-0000-0000-000000000009', 'Statement Lists The Flag', 'T-AB-09', 3.00),
+  ('7ab10000-0000-0000-0000-00000000000a', 'Adjusted To Zero', 'T-AB-10', 5.00);
+
+-- Who the job may and may not block. Nikki's rule is "tabs still unpaid
+-- after the 10th": debt for drinks up to the end of the 9th's trading day,
+-- which ends at 06:00 UTC on the 10th. The job runs late (the first morning
+-- after go-live), so a tab made up only of drinks from the 10th onward is
+-- not blocked. Members ...01 to ...0a above have a balance and no orders or
+-- adjustments at all (a balance from before the data): they count as old.
+insert into members (id, name, membership_number, tab_balance, last_settled_at) values
+  ('7ab10000-0000-0000-0000-000000000011', 'New Drinks Only', 'T-AB-21', 10.80, null),
+  ('7ab10000-0000-0000-0000-000000000012', 'Old Drink And Newer Ones', 'T-AB-22', 10.80, null),
+  ('7ab10000-0000-0000-0000-000000000013', 'Old Tab Part Paid At The Till On The 10th', 'T-AB-23', 15.00, null),
+  ('7ab10000-0000-0000-0000-000000000014', 'Old Tab Part Paid By App On The 11th', 'T-AB-24', 12.00, null),
+  ('7ab10000-0000-0000-0000-000000000015', 'New Adjustment Only', 'T-AB-25', 4.00, null),
+  ('7ab10000-0000-0000-0000-000000000016', 'Old Adjustment', 'T-AB-26', 4.00, null),
+  ('7ab10000-0000-0000-0000-000000000017', 'Paid Off On The 10th Then New Drinks', 'T-AB-27', 5.40,
+   timestamptz '2026-12-10 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000018', 'Last Orders On The 9th', 'T-AB-28', 5.40, null),
+  ('7ab10000-0000-0000-0000-000000000019', 'Old Drink Taken Off, New Drink Left', 'T-AB-29', 5.40, null);
+
+-- recorded_at is given on every row: it defaults to the database clock,
+-- and a drink counts from whichever is later of rung and recorded.
+insert into orders (member_id, payment_method, total_amount, status, is_tab_settlement, created_at, recorded_at) values
+  -- ...11: the first drink of the 10th's trading day, on the stroke of 06:00, and one that evening
+  ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-10 06:00:00+00', '2026-12-10 06:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000011', 'tab', 5.40, 'paid', false, '2026-12-10 21:15:00+00', '2026-12-10 21:15:00+00'),
+  -- ...12: one drink on the 8th, one on the 10th
+  ('7ab10000-0000-0000-0000-000000000012', 'tab', 5.40, 'paid', false, '2026-12-08 21:00:00+00', '2026-12-08 21:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000012', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...13: 20.00 of drinks on the 5th (an order from before recorded_at existed), 5.00 paid at the till on the 10th
+  ('7ab10000-0000-0000-0000-000000000013', 'tab', 20.00, 'paid', false, '2026-12-05 20:00:00+00', null),
+  ('7ab10000-0000-0000-0000-000000000013', 'cash', 5.00, 'paid', true, '2026-12-10 19:00:00+00', '2026-12-10 19:00:00+00'),
+  -- ...14: 18.00 of drinks on the 6th, 6.00 paid from the member app on the 11th (tab_payments, below)
+  ('7ab10000-0000-0000-0000-000000000014', 'tab', 18.00, 'paid', false, '2026-12-06 20:00:00+00', '2026-12-06 20:00:00+00'),
+  -- ...17: an old drink paid off in full on the evening of the 10th, then one more
+  ('7ab10000-0000-0000-0000-000000000017', 'tab', 5.40, 'paid', false, '2026-12-07 20:00:00+00', '2026-12-07 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000017', 'card', 5.40, 'paid', true, '2026-12-10 20:00:00+00', '2026-12-10 20:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000017', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00'),
+  -- ...18: the last drink of the 9th's trading day, a second before the cutoff
+  ('7ab10000-0000-0000-0000-000000000018', 'tab', 5.40, 'paid', false, '2026-12-10 05:59:59+00', '2026-12-10 05:59:59+00'),
+  -- ...19: a drink on the 8th that was taken off the tab (voided), and one on the 10th
+  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'voided', false, '2026-12-08 21:00:00+00', '2026-12-08 21:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000019', 'tab', 5.40, 'paid', false, '2026-12-10 21:00:00+00', '2026-12-10 21:00:00+00');
+
+insert into tab_payments (member_id, amount, stripe_payment_intent_id, created_at) values
+  ('7ab10000-0000-0000-0000-000000000014', 6.00, 'pi_test_tab_auto_block_part', '2026-12-11 01:00:00+00');
+
+insert into tab_adjustments (member_id, amount, reason, staff_id, created_at) values
+  ('7ab10000-0000-0000-0000-000000000015', 4.00, 'test: added on the 10th', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-10 12:00:00+00'),
+  ('7ab10000-0000-0000-0000-000000000016', 4.00, 'test: added on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00'),
+  -- a reduction is not something owed: it never makes a tab "old"
+  ('7ab10000-0000-0000-0000-000000000015', -1.00, 'test: taken off on the 1st', '7ab10000-0000-0000-0000-0000000000e2', '2026-12-01 12:00:00+00');
+
+update members
+   set tab_blocked = true, tab_blocked_at = now() - interval '3 days',
+       tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+ where id = '7ab10000-0000-0000-0000-000000000003';
+
+insert into auditlog.staff_sessions (staff_id, device, till_id, token_hash, trust) values
+  ('7ab10000-0000-0000-0000-0000000000e2', '7ab10000-0000-0000-0000-0000000000d1', 'till-9',
+   sha256(convert_to('tok-kim', 'utf8')), 'pin'),
+  ('7ab10000-0000-0000-0000-0000000000e1', '7ab10000-0000-0000-0000-0000000000d1', 'till-9',
+   sha256(convert_to('tok-nikki', 'utf8')), 'pin');
+
+-- undo_tab_settlement refuses once today is closed; audit.test.sql may
+-- have closed it.
+delete from z_reports where report_date = ((now() at time zone 'UTC') - interval '6 hours')::date;
+
+select count(*) as failures_before from auditlog.failures \gset
+
+-- ── A. The block ─────────────────────────────────────────────────────────
+
+select pg_temp.ok(not has_function_privilege('authenticated', 'auto_block_outstanding_tabs(timestamptz)', 'execute')
+              and not has_function_privilege('anon', 'auto_block_outstanding_tabs(timestamptz)', 'execute'),
+  'a till, a member or an anonymous caller cannot run the block');
+select pg_temp.ok((select count(*) = 1 and min(pronargs) = 1 from pg_proc
+                    where proname = 'auto_block_outstanding_tabs' and pronamespace = 'public'::regnamespace),
+  'there is exactly one auto_block_outstanding_tabs: no zero-argument overload left open');
+select pg_temp.ok(not has_function_privilege('authenticated', 'run_tab_auto_block_dec_2026(date)', 'execute')
+              and not has_function_privilege('anon', 'run_tab_auto_block_dec_2026(date)', 'execute'),
+  'nor the job that runs it');
+
+select pg_temp.ok(exists (select 1 from cron.job
+                           where jobname = 'tab-auto-block-dec-2026' and schedule = '10 6 * * *'
+                             and command like '%run_tab_auto_block_dec_2026()%'),
+  'the job is scheduled daily at 06:10 UTC (it does its work the first time it fires, then removes itself)');
+
+-- Fired on a day outside 11-31 December 2026: blocks nobody, removes itself.
+-- (The job is put back between runs: each run takes it off.)
+select pg_temp.caller('database');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-10') = 0, 'on 10 December (before go-live) the job blocks nobody');
+select pg_temp.ok((select not tab_blocked from members where id = '7ab10000-0000-0000-0000-000000000001'),
+  'and the tab is untouched');
+select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
+  'and it has unscheduled itself');
+
+select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2027-01-01') = 0, 'on New Year''s Day the job blocks nobody');
+select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
+  'and no tab is touched');
+select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
+  'and it has unscheduled itself');
+
+select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2027-12-11') = 0, 'a year late the job blocks nobody');
+select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
+  'and no tab is touched');
+select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
+  'and it has unscheduled itself');
+
+-- The last day it will still act, tried and taken back.
+savepoint last_day;
+select pg_temp.caller('database');
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-31') >= 12, 'the job still acts on 31 December 2026');
+rollback to savepoint last_day;
+select pg_temp.ok(not exists (select 1 from members where id::text like '7ab10000-%' and tab_block_auto),
+  'setup: that trial run was taken back');
+
+-- The real run, the first morning after go-live. (The cache is cleared so
+-- the job's own name is picked up, as it would be in the job's own fresh
+-- transaction.)
+select cron.schedule('tab-auto-block-dec-2026', '10 6 * * *', 'select run_tab_auto_block_dec_2026()');
+select pg_temp.caller('database');
+select run_tab_auto_block_dec_2026(date '2026-12-11') as blocked_count \gset
+select pg_temp.ok(:blocked_count >= 12, 'the job reports how many tabs it blocked');
+select pg_temp.ok(not exists (select 1 from cron.job where jobname = 'tab-auto-block-dec-2026'),
+  'and having done its work it has unscheduled itself');
+
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_blocked_at is not null and tab_blocked_by is null
+                     from members where id = '7ab10000-0000-0000-0000-000000000001'),
+  'a balance with no orders or adjustments behind it is blocked, marked automatic, with nobody named');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto
+                     from members where id = '7ab10000-0000-0000-0000-000000000002'),
+  'a zero balance is left alone');
+select pg_temp.ok((select tab_blocked and not tab_block_auto
+                          and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+                          and tab_blocked_at < now() - interval '2 days'
+                     from members where id = '7ab10000-0000-0000-0000-000000000003'),
+  'a block set by staff is left exactly as it was');
+select pg_temp.ok(exists (
+    select 1 from auditlog.log l
+     where l.table_name = 'members' and l.row_pk = '7ab10000-0000-0000-0000-000000000001' and l.action = 'update'
+       and l.actor = 'database' and l.via = 'cron:tab-auto-block-dec-2026'
+       and l.changed @> array['tab_blocked', 'tab_block_auto']
+       and (l.new_data ->> 'tab_block_auto')::boolean),
+  'the log records the block as made by the job');
+
+-- Old debt is blocked...
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000012'),
+  'a tab with a drink from before the 10th and newer drinks is blocked');
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 15.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000013'),
+  'an old tab part paid at the till on the 10th is still blocked');
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 12.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000014'),
+  'an old tab part paid from the member app on the 11th is still blocked');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000016'),
+  'an amount added to a tab before the 10th counts as old debt');
+select pg_temp.ok((select tab_blocked and tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000018'),
+  'the last drink of the 9th''s trading day (05:59:59 on the 10th) is old debt');
+-- ...a tab run up only since the 10th is not.
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_blocked_at is null
+                     from members where id = '7ab10000-0000-0000-0000-000000000011'),
+  'a tab opened only on or after 06:00 UTC on the 10th is not blocked by the job');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000015'),
+  'nor one that is only an amount added since the 10th (an older reduction does not count)');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000017'),
+  'nor one paid off in full on the 10th and run up again since');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto from members where id = '7ab10000-0000-0000-0000-000000000019'),
+  'nor one whose only older drink was taken off the tab');
+
+-- A second run finds nothing to do.
+select pg_temp.ok(run_tab_auto_block_dec_2026(date '2026-12-12') = 0, 'the job fired again the next morning blocks nobody');
+select pg_temp.ok(auto_block_outstanding_tabs(timestamptz '2026-12-10 06:00:00+00') = 0, 'running the block again changes nothing');
+
+-- Run by hand with no cutoff it is the plain rule: everything owing.
+select pg_temp.ok(auto_block_outstanding_tabs() >= 4, 'run by hand with no cutoff, it blocks every tab still owing');
+select pg_temp.ok((select bool_and(tab_blocked and tab_block_auto and tab_blocked_by is null) from members
+                    where id in ('7ab10000-0000-0000-0000-000000000011', '7ab10000-0000-0000-0000-000000000015',
+                                 '7ab10000-0000-0000-0000-000000000017', '7ab10000-0000-0000-0000-000000000019')),
+  'including the tabs opened since the 10th');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto
+                     from members where id = '7ab10000-0000-0000-0000-000000000002'),
+  'still not a zero balance');
+select pg_temp.ok((select tab_blocked and not tab_block_auto
+                          and tab_blocked_by = '7ab10000-0000-0000-0000-0000000000e2'
+                          and tab_blocked_at < now() - interval '2 days'
+                     from members where id = '7ab10000-0000-0000-0000-000000000003'),
+  'and still not a tab staff blocked');
+select pg_temp.ok(auto_block_outstanding_tabs() = 0, 'and run by hand again it changes nothing');
+
+-- ── B. Self-lifting ──────────────────────────────────────────────────────
+
+-- A part payment does not lift it.
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000004', 5.00, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 15.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000004'),
+  'a part payment leaves an automatic block in place');
+
+-- A full payment lifts it, taken by someone who may NOT unblock tabs: the
+-- unblock guard is column-specific and settle_tab never names tab_blocked.
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000001', 12.50, 'card', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_blocked_at is null and tab_blocked_by is null
+                          and tab_auto_unblocked_at is not null and tab_balance = 0
+                     from members where id = '7ab10000-0000-0000-0000-000000000001'),
+  'a full payment lifts an automatic block');
+select pg_temp.ok(exists (
+    select 1 from auditlog.log l
+     where l.table_name = 'members' and l.row_pk = '7ab10000-0000-0000-0000-000000000001' and l.action = 'update'
+       and l.actor = 'till' and l.staff_id = '7ab10000-0000-0000-0000-0000000000e2'
+       and l.changed @> array['tab_balance', 'tab_blocked', 'tab_block_auto', 'tab_auto_unblocked_at']
+       and (l.new_data ->> 'tab_blocked') = 'false'),
+  'the log records the lift, against whoever took the payment');
+
+-- Firing order is what makes the three rules below hold. Postgres fires
+-- same-kind triggers in name order.
+select pg_temp.ok(
+  (select array_agg(tgname::text order by tgname) from pg_trigger
+    where tgrelid = 'public.members'::regclass and not tgisinternal
+      and tgname in ('aa_audit_guard_fields', 'members_guard_tab_unblock', 'members_tab_auto_unblock'))
+  = array['aa_audit_guard_fields', 'members_guard_tab_unblock', 'members_tab_auto_unblock'],
+  'the self-lifting trigger fires after the protected-fields guard and after the unblock guard');
+select pg_temp.ok(not exists (
+    select 1 from pg_trigger
+     where tgrelid = 'public.members'::regclass and not tgisinternal
+       and (tgtype & 1) = 1 and (tgtype & 2) = 2 and (tgtype & 16) = 16 and (tgtype & 64) = 0
+       and tgname > 'members_tab_auto_unblock'),
+  'and no other BEFORE UPDATE trigger on members fires after it');
+
+-- A full payment does NOT lift a block set by staff.
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000003', 8.00, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_balance = 0 and tab_auto_unblocked_at is null
+                     from members where id = '7ab10000-0000-0000-0000-000000000003'),
+  'paying off a tab staff blocked leaves it blocked');
+
+-- A card payment from the member app (the Stripe webhook, service side).
+select record_tab_payment('7ab10000-0000-0000-0000-000000000005', 6.00, 'pi_test_tab_auto_block');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_auto_unblocked_at is not null
+                     from members where id = '7ab10000-0000-0000-0000-000000000005'),
+  'a member-app payment that clears the tab lifts an automatic block');
+
+-- An adjustment to zero lifts it too (known and accepted: it is audited).
+select pg_temp.caller('till', 'POST', '/rpc/adjust_tab_balance', 'tok-kim');
+select adjust_tab_balance('7ab10000-0000-0000-0000-00000000000a', -5.00);
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto
+                     from members where id = '7ab10000-0000-0000-0000-00000000000a'),
+  'adjusting an automatically blocked tab to zero lifts the block');
+
+-- A till talking to the table directly gets nowhere.
+select pg_temp.caller('till', 'PATCH', '/members', 'tok-kim');
+select pg_temp.ok(pg_temp.refused(
+  $sql$update members set tab_blocked = false where id = '7ab10000-0000-0000-0000-000000000008'$sql$),
+  'a till''s direct UPDATE of tab_blocked = false is still refused');
+select pg_temp.ok(pg_temp.refused(
+  $sql$update members set tab_block_auto = false where id = '7ab10000-0000-0000-0000-000000000008'$sql$),
+  'a till cannot clear tab_block_auto directly');
+select pg_temp.ok(pg_temp.refused(
+  $sql$update members set tab_block_auto = true where id = '7ab10000-0000-0000-0000-000000000002'$sql$),
+  'a till cannot set tab_block_auto directly');
+-- Undo decides whether to put a block back from tab_auto_unblocked_at
+-- (member ...01 has one: its block lifted above). A till that could blank
+-- it could settle, blank it, undo, and keep the tab open.
+select pg_temp.ok(pg_temp.refused(
+  $sql$update members set tab_auto_unblocked_at = null where id = '7ab10000-0000-0000-0000-000000000001'$sql$),
+  'a till cannot rewrite when a tab unblocked itself');
+select pg_temp.ok(not pg_temp.refused(
+  $sql$update members set tab_block_auto = true, notes = 'unchanged flag re-sent' where id = '7ab10000-0000-0000-0000-000000000008'$sql$),
+  're-sending the flag unchanged is not refused');
+-- The protected-fields guard puts a directly written balance back BEFORE
+-- the self-lifting trigger looks at it.
+update members set tab_balance = 0 where id = '7ab10000-0000-0000-0000-000000000008';
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_balance = 7.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000008'),
+  'a till writing tab_balance = 0 directly neither changes the balance nor lifts the block');
+
+-- A statement from the app's own code that happens to list tab_blocked as
+-- well: the guard judges what the statement asked for (still blocked) and
+-- only then does the trigger lift it. With the triggers in the other
+-- order this would be refused as a till unblocking a tab.
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select pg_temp.ok(not pg_temp.refused(
+  $sql$update members set tab_balance = 0, tab_blocked = tab_blocked where id = '7ab10000-0000-0000-0000-000000000009'$sql$),
+  'a clearing statement that also lists tab_blocked is not refused');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto
+                     from members where id = '7ab10000-0000-0000-0000-000000000009'),
+  'and the automatic block lifts');
+
+-- Lifting an automatic block early is Admin's or Nikki's call, as for any block.
+select pg_temp.caller('till', 'POST', '/rpc/unblock_tab', 'tok-kim');
+select pg_temp.ok(pg_temp.refused($sql$select unblock_tab('7ab10000-0000-0000-0000-000000000007')$sql$),
+  'staff who may not unblock cannot lift an automatic block early');
+select pg_temp.caller('till', 'POST', '/rpc/unblock_tab', 'tok-nikki');
+select unblock_tab('7ab10000-0000-0000-0000-000000000007');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_auto_unblocked_at is null and tab_balance = 4.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000007'),
+  'Nikki''s unblock clears the automatic flag (and is not recorded as a self-lift)');
+
+-- ── C. Undo ──────────────────────────────────────────────────────────────
+
+-- The settlement that lifted an automatic block is undone: the block goes back.
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-000000000006', 9.00, 'cash', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked from members where id = '7ab10000-0000-0000-0000-000000000006'),
+  'setup: the payment lifted the block');
+select id as lifting_order from orders
+ where member_id = '7ab10000-0000-0000-0000-000000000006' and is_tab_settlement and status = 'paid' \gset
+select pg_temp.caller('till', 'POST', '/rpc/undo_tab_settlement', 'tok-kim');
+select undo_tab_settlement(:'lifting_order', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and tab_block_auto and tab_blocked_at is not null and tab_blocked_by is null
+                          and tab_auto_unblocked_at is null and tab_balance = 9.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000006'),
+  'undoing the payment that lifted an automatic block puts the block back');
+
+-- Undoing a payment on a tab staff blocked leaves it as staff left it.
+select id as manual_order from orders
+ where member_id = '7ab10000-0000-0000-0000-000000000003' and is_tab_settlement and status = 'paid' \gset
+select pg_temp.caller('till', 'POST', '/rpc/undo_tab_settlement', 'tok-kim');
+select undo_tab_settlement(:'manual_order', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select tab_blocked and not tab_block_auto and tab_balance = 8.00
+                     from members where id = '7ab10000-0000-0000-0000-000000000003'),
+  'undo on a staff-blocked tab: still blocked, still not automatic');
+
+-- Undoing an ordinary payment blocks nobody.
+insert into members (id, name, membership_number, tab_balance)
+values ('7ab10000-0000-0000-0000-00000000000b', 'Never Blocked', 'T-AB-11', 6.00);
+select pg_temp.caller('till', 'POST', '/rpc/settle_tab', 'tok-kim');
+select settle_tab('7ab10000-0000-0000-0000-00000000000b', 6.00, 'card', 'till-9', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select id as plain_order from orders
+ where member_id = '7ab10000-0000-0000-0000-00000000000b' and is_tab_settlement and status = 'paid' \gset
+select pg_temp.caller('till', 'POST', '/rpc/undo_tab_settlement', 'tok-kim');
+select undo_tab_settlement(:'plain_order', '7ab10000-0000-0000-0000-0000000000e2');
+select pg_temp.caller('database');
+select pg_temp.ok((select not tab_blocked and not tab_block_auto and tab_balance = 6.00
+                     from members where id = '7ab10000-0000-0000-0000-00000000000b'),
+  'undoing an ordinary payment does not block the tab');
+
+-- ── D. The audit layer is undisturbed ────────────────────────────────────
+
+select pg_temp.ok((select count(*) from auditlog.failures) = :failures_before,
+  'no audit capture or guard failures were recorded');
+select pg_temp.ok(auditlog.manifest() = (select digest from auditlog.manifests order by id desc limit 1),
+  'the audit layer''s own code is unchanged, so no manifest re-acceptance is needed');
+
+rollback;
