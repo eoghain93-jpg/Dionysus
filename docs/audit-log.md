@@ -13,10 +13,10 @@ You read it in the till app: **Log** in the menu.
 
 | | Examples | Recorded by |
 |---|---|---|
-| **Every data change** | a sale and its lines, a void, a price or product edit, a tab payment or adjustment, a tab being blocked or unblocked, wastage and staff drinks, a member edit, someone made staff, a promotion switched on, Close Day | the database itself, whatever made the change (till, phone app, Stripe, the dashboard, hand-written SQL) |
+| **Every data change** | a sale and its lines, a void, a price or product edit, a tab payment or adjustment, a tab being blocked or unblocked, a tab limit set, changed or removed, wastage and staff drinks, a member edit, someone made staff, a promotion switched on, Close Day | the database itself, whatever made the change (till, phone app, Stripe, the dashboard, hand-written SQL) |
 | **Sign-ins and PINs** | who signed in on which till and when, sign-outs, wrong PINs, lockouts, PIN re-checks and what they were for, a PIN being set or changed | the database |
 | **Refused attempts** | a till trying to delete or edit a past sale, stock movement, tab adjustment or correction directly | the database |
-| **Till actions** | line removed from an order, order voided before payment, an order parked and brought back, a tab sale refused because the tab is blocked, members-only pricing switched on, drawer opened with no sale, printer address changed, report viewed / exported / emailed, till went offline, queued sales sent later, till locked / unlocked | the till app (shown as "reported by the till") |
+| **Till actions** | line removed from an order, order voided before payment, an order parked and brought back, a tab sale refused because the tab is blocked or the sale would take it over its limit, an amount added by hand to a tab that is blocked or over its limit, members-only pricing switched on, drawer opened with no sale, printer address changed, report viewed / exported / emailed, till went offline, queued sales sent later, till locked / unlocked | the till app (shown as "reported by the till") |
 | **The log's own health** | nightly integrity check, a till seen from a new network address, anything not being recorded, the log being viewed | the database |
 
 For each sale line the log also freezes the product's **list prices at that
