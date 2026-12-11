@@ -172,3 +172,117 @@ select cron.schedule(
   '10 6 * * *',
   'select run_tab_auto_block_dec_2026()'
 );
+
+-- ── 3. The guard also protects tab_block_auto and tab_auto_unblocked_at ──
+
+-- As 20261124120000 (a till, member or anonymous caller cannot take a tab
+-- from blocked to unblocked except through unblock_tab), plus: those
+-- callers cannot change
+--   * tab_block_auto. Otherwise a till could mark a manual block automatic
+--     and have it lift on the next payment.
+--   * tab_auto_unblocked_at. undo_tab_settlement (below) reads it to decide
+--     whether the payment being undone is the one that lifted an automatic
+--     block. A till that could blank it could settle, blank it, undo, and
+--     keep both the money and an open tab.
+--
+-- "is distinct from", so a row re-sent with either value unchanged is fine.
+-- The app's own code that must set them (undo_tab_settlement, below) says
+-- so with tabs.auto_block_ok, the same way unblock_tab uses
+-- tabs.unblock_ok. The cron job and the SQL editor are not API callers and
+-- are not restricted.
+--
+-- The self-lifting trigger (section 4) writes both columns too, for
+-- payments taken by tills. That never reaches this guard: the guard fires
+-- only for columns the STATEMENT names, and it has already run by the time
+-- that trigger changes anything.
+create or replace function members_guard_tab_unblock()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, auditlog, extensions
+as $$
+begin
+  if old.tab_blocked and not new.tab_blocked
+     and coalesce(current_setting('tabs.unblock_ok', true), '') <> 'on'
+     and (auditlog.ctx()).actor in ('till', 'member', 'anon') then
+    raise exception 'Only Admin or Nikki can unblock a tab'
+      using errcode = 'insufficient_privilege';
+  end if;
+  if new.tab_block_auto is distinct from old.tab_block_auto
+     and coalesce(current_setting('tabs.auto_block_ok', true), '') <> 'on'
+     and (auditlog.ctx()).actor in ('till', 'member', 'anon') then
+    raise exception 'Only the system can mark a tab block as automatic'
+      using errcode = 'insufficient_privilege';
+  end if;
+  if new.tab_auto_unblocked_at is distinct from old.tab_auto_unblocked_at
+     and coalesce(current_setting('tabs.auto_block_ok', true), '') <> 'on'
+     and (auditlog.ctx()).actor in ('till', 'member', 'anon') then
+    raise exception 'Only the system can record when a tab unblocked itself'
+      using errcode = 'insufficient_privilege';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists members_guard_tab_unblock on members;
+create trigger members_guard_tab_unblock
+  before update of tab_blocked, tab_block_auto, tab_auto_unblocked_at on members
+  for each row execute function members_guard_tab_unblock();
+
+-- ── 4. Self-lifting ──────────────────────────────────────────────────────
+
+-- An automatic block lifts itself when the tab's balance reaches zero.
+-- One place, so every route is covered and no money function is restated.
+-- Also keeps tab_block_auto honest: whenever a tab ends up unblocked (an
+-- early unblock by Admin or Nikki included), the flag is cleared.
+--
+-- Known and accepted: any member of staff who adjusts an automatically
+-- blocked tab down to zero, or removes its last drink, lifts the block.
+-- Both are already recorded in the audit log with who did it.
+create or replace function members_tab_auto_unblock()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if old.tab_blocked and old.tab_block_auto and new.tab_blocked
+     and coalesce(new.tab_balance, 0) <= 0 then
+    new.tab_blocked := false;
+    new.tab_blocked_at := null;
+    new.tab_blocked_by := null;
+    new.tab_auto_unblocked_at := now();
+  end if;
+  if not new.tab_blocked then
+    new.tab_block_auto := false;
+  end if;
+  return new;
+end;
+$$;
+
+-- THE NAME IS LOAD-BEARING. Postgres fires BEFORE triggers of the same
+-- kind in name order, and this one must fire LAST of the three on members:
+--
+--   aa_audit_guard_fields      (update of tab_balance, pin_hash, ...)
+--   members_guard_tab_unblock  (update of tab_blocked, tab_block_auto,
+--                               tab_auto_unblocked_at)
+--   members_tab_auto_unblock   (every update)                 <- this one
+--
+--   * after aa_audit_guard_fields: that guard puts back a tab_balance a
+--     till tried to write straight into the row. The lift must see the
+--     balance as it will really be stored, or "PATCH tab_balance = 0"
+--     would be a way to lift a block.
+--   * after members_guard_tab_unblock: the guard must judge what the
+--     CALLER asked for. It is column-specific, so it does not fire at all
+--     for a payment (which never names tab_blocked); and for a statement
+--     that does name it, it has already run by the time this trigger
+--     changes anything, so it never mistakes this lift for a till
+--     unblocking a tab, nor this trigger's clearing of tab_block_auto
+--     (or its stamping of tab_auto_unblocked_at) for a till writing them.
+--
+-- "members_auto_unblock" would sort BEFORE the guard and break the second
+-- point. supabase/tests/tab_auto_block.test.sql asserts the order and that
+-- nothing fires after this.
+drop trigger if exists members_tab_auto_unblock on members;
+create trigger members_tab_auto_unblock
+  before update on members
+  for each row execute function members_tab_auto_unblock();
